@@ -16,20 +16,25 @@ Public Reinforcement Learning & Behavior Cloning framework for Legion TD 2 (`1v1
    ```
 
 ## Workflow
-1. **Build Behavior Cloning Dataset from API Match History JSON**:
+1. **Fetch High-Elo Ranked Replays (Resumable JSONL)**:
    ```bash
-   python scripts/build_bc_dataset.py --games path/to/api_games.json --map path/to/map_dir --out data/bc_dataset.npz
+   python scripts/fetch_api_games.py --out data/high_elo_games.jsonl --target-games 500 --min-elo 2000
    ```
-2. **Pretrain Policy via Behavior Cloning**:
+   Reads the key from `LTD2_API_KEY` or `--api-key-file`.
+2. **Build Behavior Cloning Dataset from API Match History JSON/JSONL**:
    ```bash
-   python scripts/train_bc.py --dataset data/bc_dataset.npz --map path/to/map_dir --out runs/bc.pt
+   python scripts/build_bc_dataset.py --games data/high_elo_games.jsonl --map path/to/map_dir --out data/bc_high_elo.npz
    ```
-3. **1v1 Self-Play PPO (Warm-Started from BC) → 2v2 Transfer**:
+3. **Pretrain Policy via Behavior Cloning**:
+   ```bash
+   python scripts/train_bc.py --dataset data/bc_high_elo.npz --map path/to/map_dir --out runs/bc.pt
+   ```
+4. **1v1 Self-Play PPO (Warm-Started from BC) → 2v2 Transfer**:
    ```bash
    python scripts/train_ppo.py --mode 1v1 --map path/to/map_dir --init runs/bc.pt --out runs/ppo_1v1.pt
    python scripts/train_ppo.py --mode 2v2 --map path/to/map_dir --init runs/ppo_1v1.pt --out runs/ppo_2v2.pt
    ```
-4. **Evaluate vs Rust HeuristicBot**:
+5. **Evaluate vs Rust HeuristicBot**:
    ```bash
    python scripts/eval_arena.py --ckpt runs/ppo_1v1.pt --map path/to/map_dir --mode 1v1 --games 16
    ```

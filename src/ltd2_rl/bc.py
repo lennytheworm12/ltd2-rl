@@ -172,6 +172,26 @@ def _build_public_view_json(
     return json.dumps(payload)
 
 
+def _load_games_file(path: Path) -> list[dict[str, Any]]:
+    """Loads matches from either a JSON array (`.json`) or newline-delimited `.jsonl`."""
+    if path.suffix.lower() == ".jsonl":
+        games: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                raw = line.strip()
+                if not raw:
+                    continue
+                try:
+                    games.append(json.loads(raw))
+                except json.JSONDecodeError:
+                    continue
+        return games
+    loaded = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(loaded, list):
+        return loaded
+    raise ValueError(f"{path} must contain a JSON list or JSONL match records")
+
+
 def convert_api_games_to_bc(
     games_path: str | Path,
     bridge: Any,
@@ -179,8 +199,8 @@ def convert_api_games_to_bc(
     min_elo: int = 0,
     max_games: int | None = None,
 ) -> dict[str, Any]:
-    """Converts official LTD2 APIv2 match JSONs into Behavior Cloning `.npz` transitions."""
-    raw_games = json.loads(Path(games_path).read_text(encoding="utf-8"))
+    """Converts official LTD2 APIv2 match JSON/JSONL records into Behavior Cloning `.npz` transitions."""
+    raw_games = _load_games_file(Path(games_path))
     if max_games is not None:
         raw_games = raw_games[:max_games]
 
