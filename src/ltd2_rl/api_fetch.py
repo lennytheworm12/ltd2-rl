@@ -24,6 +24,7 @@ class FetchConfig:
     version_prefix: str = "v26.12"
     queue_type: str = "Normal"
     max_players: int = 200
+    player_offset: int = 0
     pages_per_player: int = 2
     delay_secs: float = 0.35
     timeout_secs: float = 20.0
@@ -166,10 +167,12 @@ def fetch_games(
     if len(seen_ids) < cfg.target_games:
         if cfg.mode == "leaderboard":
             player_ids: list[str] = []
-            for p_off in range(0, cfg.max_players, 50):
+            start_off = max(0, cfg.player_offset)
+            end_off = start_off + cfg.max_players
+            for p_off in range(start_off, end_off, 50):
                 params = urllib.parse.urlencode(
                     {
-                        "limit": min(50, cfg.max_players - p_off),
+                        "limit": min(50, end_off - p_off),
                         "offset": p_off,
                         "sortBy": "overallElo",
                         "sortDirection": -1,

@@ -344,7 +344,7 @@ def convert_api_games_to_bc(
                         vocab_info=vinfo,
                     )
                     obs_vec = bridge.encode_public_view_json(v_json)
-                    obs_list.append(obs_vec)
+                    obs_list.append(obs_vec.astype(np.float16))
                     atype_list.append(int(at))
                     arg0_list.append(int(a0))
                     arg1_list.append(int(a1))
@@ -480,7 +480,12 @@ def convert_api_games_to_bc(
     if not obs_list:
         raise RuntimeError(f"no BC transitions extracted from {games_path}")
 
-    obs_arr = np.stack(obs_list, axis=0).astype(np.float32)
+    obs_dim = int(obs_list[0].shape[0])
+    obs_arr = np.empty((len(obs_list), obs_dim), dtype=np.float16)
+    for i in range(len(obs_list)):
+        obs_arr[i] = obs_list[i]
+        obs_list[i] = None  # release chunk early to avoid doubling RAM
+    del obs_list
     atype_arr = np.asarray(atype_list, dtype=np.int64)
     arg0_arr = np.asarray(arg0_list, dtype=np.int64)
     arg1_arr = np.asarray(arg1_list, dtype=np.int64)
@@ -523,7 +528,7 @@ def train_bc(
     torch.manual_seed(seed)
     dev = _select_device(device)
     data = np.load(dataset_npz)
-    obs_t = torch.from_numpy(data["obs"]).float()
+    obs_t = torch.from_numpy(data["obs"])
     atype_t = torch.from_numpy(data["action_type"]).long()
     arg0_t = torch.from_numpy(data["arg0"]).long()
     arg1_t = torch.from_numpy(data["arg1"]).long()
@@ -547,7 +552,7 @@ def train_bc(
             idx = perm[start : start + batch_size]
             opt.zero_grad(set_to_none=True)
             loss, stats = model.bc_loss(
-                obs_t[idx].to(dev),
+                obs_t[idx].to(dev, dtype=torch.float32),
                 atype_t[idx].to(dev),
                 arg0_t[idx].to(dev),
                 arg1_t[idx].to(dev),

@@ -28,6 +28,7 @@ def main() -> None:
     p.add_argument("--queue-type", default="Normal")
     p.add_argument("--mode", choices=["leaderboard", "recent"], default="leaderboard")
     p.add_argument("--max-players", type=int, default=200)
+    p.add_argument("--player-offset", type=int, default=0)
     p.add_argument("--pages-per-player", type=int, default=2)
     p.add_argument("--delay", type=float, default=0.35)
     p.add_argument("--api-key-file", default=None, help="Path to text file containing API key")
@@ -41,6 +42,7 @@ def main() -> None:
         version_prefix=args.version_prefix,
         queue_type=args.queue_type,
         max_players=args.max_players,
+        player_offset=args.player_offset,
         pages_per_player=args.pages_per_player,
         delay_secs=args.delay,
     )
