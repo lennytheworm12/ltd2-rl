@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 import time
@@ -527,10 +528,18 @@ def train_bc(
     value_coef: float = 0.5,
     device: str = "auto",
     seed: int = 42,
+    use_amp: bool = False,
 ) -> dict[str, Any]:
     """Trains `Ltd2ActorCritic` via supervised Behavior Cloning and saves checkpoint."""
     torch.manual_seed(seed)
     dev = _select_device(device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
     data = np.load(dataset_npz)
     obs_t = torch.from_numpy(data["obs"])
     atype_t = torch.from_numpy(data["action_type"]).long()
@@ -562,14 +571,15 @@ def train_bc(
         for start in range(0, n, batch_size):
             idx = perm[start : start + batch_size]
             opt.zero_grad(set_to_none=True)
-            loss, stats = model.bc_loss(
-                obs_t[idx].to(dev, dtype=torch.float32),
-                atype_t[idx].to(dev),
-                arg0_t[idx].to(dev),
-                arg1_t[idx].to(dev),
-                val_t[idx].to(dev),
-                value_coef=value_coef,
-            )
+            with amp_ctx:
+                loss, stats = model.bc_loss(
+                    obs_t[idx].to(dev, dtype=torch.float32),
+                    atype_t[idx].to(dev),
+                    arg0_t[idx].to(dev),
+                    arg1_t[idx].to(dev),
+                    val_t[idx].to(dev),
+                    value_coef=value_coef,
+                )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()

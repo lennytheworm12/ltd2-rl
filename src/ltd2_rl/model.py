@@ -176,27 +176,35 @@ class PolicyConfig:
 
 def _safe_masked_logits(logits: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Masks invalid entries safely without creating all-masked NaN rows."""
+    logits_f32 = logits.float()
     has_valid = mask.any(dim=-1)
     safe_mask = torch.where(has_valid.unsqueeze(-1), mask, torch.ones_like(mask))
-    masked = logits.masked_fill(~safe_mask, -1e9)
+    masked = logits_f32.masked_fill(~safe_mask, -1e9)
     return masked, has_valid
 
 
 def _sample_or_argmax(
-    logits: torch.Tensor, mask: torch.Tensor, deterministic: bool
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    deterministic: bool,
+    need_entropy: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Samples (or takes argmax) from a safely masked categorical distribution."""
+    """Samples (or takes argmax) from a safely masked categorical distribution via Gumbel-max."""
     masked_logits, has_valid = _safe_masked_logits(logits, mask)
     log_probs = F.log_softmax(masked_logits, dim=-1)
-    probs = log_probs.exp()
     if deterministic:
         idx = torch.argmax(masked_logits, dim=-1)
     else:
-        idx = torch.multinomial(probs, num_samples=1).squeeze(-1)
+        gumbel = -torch.empty_like(masked_logits).exponential_().clamp_min_(1e-20).log()
+        idx = torch.argmax(masked_logits + gumbel, dim=-1)
     chosen_lp = log_probs.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
-    entropy = -(probs * log_probs).sum(dim=-1)
     chosen_lp = torch.where(has_valid, chosen_lp, torch.zeros_like(chosen_lp))
-    entropy = torch.where(has_valid, entropy, torch.zeros_like(entropy))
+    if need_entropy:
+        probs = log_probs.exp()
+        entropy = -(probs * log_probs).sum(dim=-1)
+        entropy = torch.where(has_valid, entropy, torch.zeros_like(entropy))
+    else:
+        entropy = torch.zeros_like(chosen_lp)
     return idx, chosen_lp, entropy
 
 
@@ -308,11 +316,11 @@ class Ltd2ActorCritic(nn.Module):
         if cell_feats is not None and self.cell_query is not None:
             q = self.cell_query(h_cell)
             scale = float(self.cfg.spatial_channels) ** -0.5
-            logits = logits + torch.einsum("bnc,bc->bn", cell_feats, q) * scale
+            logits = logits.float() + torch.einsum("bnc,bc->bn", cell_feats.float(), q.float()) * scale
         return logits
 
     def value(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.value_head(self.encode(obs)).squeeze(-1)
+        return self.value_head(self.encode(obs)).squeeze(-1).float()
 
     @torch.no_grad()
     def act(
@@ -320,123 +328,167 @@ class Ltd2ActorCritic(nn.Module):
         obs: torch.Tensor,
         masks: dict[str, torch.Tensor],
         deterministic: bool = False,
+        need_entropy: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Samples a guaranteed-legal factored action `(atype, arg0, arg1, log_prob, entropy, value)`."""
         h, cell_feats = self.encode_with_spatial(obs)
-        value = self.value_head(h).squeeze(-1)
+        value = self.value_head(h).squeeze(-1).float()
         bsz = obs.shape[0]
         device = obs.device
 
         at_logits = self.action_type_head(h)
-        atype, total_lp, total_ent = _sample_or_argmax(at_logits, masks["action_types"], deterministic)
+        atype, total_lp, total_ent = _sample_or_argmax(
+            at_logits, masks["action_types"], deterministic, need_entropy=need_entropy
+        )
 
         arg0 = torch.zeros(bsz, dtype=torch.long, device=device)
         arg1 = torch.zeros(bsz, dtype=torch.long, device=device)
 
+        # Single 14-int GPU->CPU sync skips launching unused sub-heads on Pass/Worker steps.
+        counts = torch.bincount(atype, minlength=self.cfg.num_action_types).cpu().tolist()
+
         # Head 1: ChooseVariant
-        m_var = atype == ActionType.CHOOSE_VARIANT
-        if m_var.any():
+        if counts[ActionType.CHOOSE_VARIANT]:
+            idx = (atype == ActionType.CHOOSE_VARIANT).nonzero(as_tuple=True)[0]
             v_idx, v_lp, v_ent = _sample_or_argmax(
-                self.variant_head(h), masks["variants"], deterministic
+                self.variant_head(h[idx]),
+                masks["variants"][idx],
+                deterministic,
+                need_entropy=need_entropy,
             )
-            arg0 = torch.where(m_var, v_idx, arg0)
-            total_lp = total_lp + torch.where(m_var, v_lp, 0.0)
-            total_ent = total_ent + torch.where(m_var, v_ent, 0.0)
+            arg0[idx] = v_idx
+            total_lp[idx] += v_lp
+            if need_entropy:
+                total_ent[idx] += v_ent
 
         # Head 2: Build (fighter -> cell conditioned on fighter + 2D spatial cell features)
-        m_bld = atype == ActionType.BUILD
-        if m_bld.any():
+        if counts[ActionType.BUILD]:
+            idx = (atype == ActionType.BUILD).nonzero(as_tuple=True)[0]
+            h_bld = h[idx]
             f_idx, f_lp, f_ent = _sample_or_argmax(
-                self.build_fighter_head(h), masks["build_fighters"], deterministic
+                self.build_fighter_head(h_bld),
+                masks["build_fighters"][idx],
+                deterministic,
+                need_entropy=need_entropy,
             )
-            h_cell = h + self.fighter_emb(f_idx.clamp(max=self.cfg.num_fighters - 1))
+            h_cell = h_bld + self.fighter_emb(f_idx.clamp(max=self.cfg.num_fighters - 1))
+            cf_sub = cell_feats[idx] if cell_feats is not None else None
             c_idx, c_lp, c_ent = _sample_or_argmax(
-                self._build_cell_logits(h_cell, cell_feats), masks["build_cells"], deterministic
+                self._build_cell_logits(h_cell, cf_sub),
+                masks["build_cells"][idx],
+                deterministic,
+                need_entropy=need_entropy,
             )
-            arg0 = torch.where(m_bld, f_idx, arg0)
-            arg1 = torch.where(m_bld, c_idx, arg1)
-            total_lp = total_lp + torch.where(m_bld, f_lp + c_lp, 0.0)
-            total_ent = total_ent + torch.where(m_bld, f_ent + c_ent, 0.0)
+            arg0[idx] = f_idx
+            arg1[idx] = c_idx
+            total_lp[idx] += f_lp + c_lp
+            if need_entropy:
+                total_ent[idx] += f_ent + c_ent
 
         # Heads 3, 4, 5, 9, 11: tower-targeted actions
-        m_upg = atype == ActionType.UPGRADE
-        m_sell = atype == ActionType.SELL
-        m_down = atype == ActionType.DOWNGRADE
-        m_ab = atype == ActionType.USE_TOWER_ABILITY
-        m_champ = atype == ActionType.PLACE_CHAMPION
-        m_tower = m_upg | m_sell | m_down | m_ab | m_champ
-        if m_tower.any():
-            tower_mask = torch.zeros((bsz, self.cfg.max_towers), dtype=torch.bool, device=device)
-            tower_mask = torch.where(m_upg.unsqueeze(-1), masks["upgrade_targets"].any(dim=-1), tower_mask)
-            tower_mask = torch.where(m_sell.unsqueeze(-1), masks["sell_towers"], tower_mask)
-            tower_mask = torch.where(m_down.unsqueeze(-1), masks["downgrade_towers"], tower_mask)
-            tower_mask = torch.where(m_ab.unsqueeze(-1), masks["tower_abilities"].any(dim=-1), tower_mask)
-            tower_mask = torch.where(m_champ.unsqueeze(-1), masks["champion_towers"], tower_mask)
-
+        any_tower = (
+            counts[ActionType.UPGRADE]
+            + counts[ActionType.SELL]
+            + counts[ActionType.DOWNGRADE]
+            + counts[ActionType.USE_TOWER_ABILITY]
+            + counts[ActionType.PLACE_CHAMPION]
+        )
+        if any_tower:
+            m_tower = (
+                (atype == ActionType.UPGRADE)
+                | (atype == ActionType.SELL)
+                | (atype == ActionType.DOWNGRADE)
+                | (atype == ActionType.USE_TOWER_ABILITY)
+                | (atype == ActionType.PLACE_CHAMPION)
+            )
+            idx_t = m_tower.nonzero(as_tuple=True)[0]
+            at_sub = atype[idx_t]
+            tower_mask = torch.zeros((idx_t.shape[0], self.cfg.max_towers), dtype=torch.bool, device=device)
+            tower_mask = torch.where(
+                (at_sub == ActionType.UPGRADE).unsqueeze(-1),
+                masks["upgrade_targets"][idx_t].any(dim=-1),
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.SELL).unsqueeze(-1),
+                masks["sell_towers"][idx_t],
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.DOWNGRADE).unsqueeze(-1),
+                masks["downgrade_towers"][idx_t],
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.USE_TOWER_ABILITY).unsqueeze(-1),
+                masks["tower_abilities"][idx_t].any(dim=-1),
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.PLACE_CHAMPION).unsqueeze(-1),
+                masks["champion_towers"][idx_t],
+                tower_mask,
+            )
             t_idx, t_lp, t_ent = _sample_or_argmax(
-                self.tower_slot_head(h), tower_mask, deterministic
+                self.tower_slot_head(h[idx_t]),
+                tower_mask,
+                deterministic,
+                need_entropy=need_entropy,
             )
-            arg0 = torch.where(m_tower, t_idx, arg0)
-            total_lp = total_lp + torch.where(m_tower, t_lp, 0.0)
-            total_ent = total_ent + torch.where(m_tower, t_ent, 0.0)
+            arg0[idx_t] = t_idx
+            total_lp[idx_t] += t_lp
+            if need_entropy:
+                total_ent[idx_t] += t_ent
 
-            b_arange = torch.arange(bsz, device=device)
-            t_clamped = t_idx.clamp(max=self.cfg.max_towers - 1)
-            h_tower = h + self.tower_emb(t_clamped)
-
-            if m_upg.any():
-                upg_row_mask = masks["upgrade_targets"][b_arange, t_clamped]
+            if counts[ActionType.UPGRADE]:
+                idx_u = (atype == ActionType.UPGRADE).nonzero(as_tuple=True)[0]
+                tu = arg0[idx_u].clamp(max=self.cfg.max_towers - 1)
+                h_u = h[idx_u] + self.tower_emb(tu)
                 u_idx, u_lp, u_ent = _sample_or_argmax(
-                    self.upgrade_target_head(h_tower), upg_row_mask, deterministic
+                    self.upgrade_target_head(h_u),
+                    masks["upgrade_targets"][idx_u, tu],
+                    deterministic,
+                    need_entropy=need_entropy,
                 )
-                arg1 = torch.where(m_upg, u_idx, arg1)
-                total_lp = total_lp + torch.where(m_upg, u_lp, 0.0)
-                total_ent = total_ent + torch.where(m_upg, u_ent, 0.0)
+                arg1[idx_u] = u_idx
+                total_lp[idx_u] += u_lp
+                if need_entropy:
+                    total_ent[idx_u] += u_ent
 
-            if m_ab.any():
-                ab_row_mask = masks["tower_abilities"][b_arange, t_clamped]
+            if counts[ActionType.USE_TOWER_ABILITY]:
+                idx_a = (atype == ActionType.USE_TOWER_ABILITY).nonzero(as_tuple=True)[0]
+                ta = arg0[idx_a].clamp(max=self.cfg.max_towers - 1)
+                h_a = h[idx_a] + self.tower_emb(ta)
                 a_idx, a_lp, a_ent = _sample_or_argmax(
-                    self.ability_head(h_tower), ab_row_mask, deterministic
+                    self.ability_head(h_a),
+                    masks["tower_abilities"][idx_a, ta],
+                    deterministic,
+                    need_entropy=need_entropy,
                 )
-                arg1 = torch.where(m_ab, a_idx, arg1)
-                total_lp = total_lp + torch.where(m_ab, a_lp, 0.0)
-                total_ent = total_ent + torch.where(m_ab, a_ent, 0.0)
+                arg1[idx_a] = a_idx
+                total_lp[idx_a] += a_lp
+                if need_entropy:
+                    total_ent[idx_a] += a_ent
 
-        # Head 7: HireMerc
-        m_merc = atype == ActionType.HIRE_MERC
-        if m_merc.any():
-            mi, mlp, ment = _sample_or_argmax(self.merc_head(h), masks["mercs"], deterministic)
-            arg0 = torch.where(m_merc, mi, arg0)
-            total_lp = total_lp + torch.where(m_merc, mlp, 0.0)
-            total_ent = total_ent + torch.where(m_merc, ment, 0.0)
-
-        # Head 8: ResearchKing
-        m_king = atype == ActionType.RESEARCH_KING
-        if m_king.any():
-            ki, klp, kent = _sample_or_argmax(
-                self.king_head(h), masks["king_researches"], deterministic
-            )
-            arg0 = torch.where(m_king, ki, arg0)
-            total_lp = total_lp + torch.where(m_king, klp, 0.0)
-            total_ent = total_ent + torch.where(m_king, kent, 0.0)
-
-        # Head 10: ChooseSpell
-        m_spell = atype == ActionType.CHOOSE_SPELL
-        if m_spell.any():
-            si, slp, sent = _sample_or_argmax(self.spell_head(h), masks["spells"], deterministic)
-            arg0 = torch.where(m_spell, si, arg0)
-            total_lp = total_lp + torch.where(m_spell, slp, 0.0)
-            total_ent = total_ent + torch.where(m_spell, sent, 0.0)
-
-        # Head 12: Reroll
-        m_rer = atype == ActionType.REROLL
-        if m_rer.any():
-            ri, rlp, rent = _sample_or_argmax(
-                self.reroll_head(h), masks["reroll_modes"], deterministic
-            )
-            arg0 = torch.where(m_rer, ri, arg0)
-            total_lp = total_lp + torch.where(m_rer, rlp, 0.0)
-            total_ent = total_ent + torch.where(m_rer, rent, 0.0)
+        # Heads 7, 8, 10, 12: HireMerc, ResearchKing, ChooseSpell, Reroll
+        for at_id, head, mask_key in (
+            (ActionType.HIRE_MERC, self.merc_head, "mercs"),
+            (ActionType.RESEARCH_KING, self.king_head, "king_researches"),
+            (ActionType.CHOOSE_SPELL, self.spell_head, "spells"),
+            (ActionType.REROLL, self.reroll_head, "reroll_modes"),
+        ):
+            if counts[at_id]:
+                idx = (atype == at_id).nonzero(as_tuple=True)[0]
+                si, slp, sent = _sample_or_argmax(
+                    head(h[idx]),
+                    masks[mask_key][idx],
+                    deterministic,
+                    need_entropy=need_entropy,
+                )
+                arg0[idx] = si
+                total_lp[idx] += slp
+                if need_entropy:
+                    total_ent[idx] += sent
 
         return atype, arg0, arg1, total_lp, total_ent, value
 
@@ -450,75 +502,124 @@ class Ltd2ActorCritic(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Evaluates `(log_prob, entropy, value)` for a batch of actions."""
         h, cell_feats = self.encode_with_spatial(obs)
-        value = self.value_head(h).squeeze(-1)
+        value = self.value_head(h).squeeze(-1).float()
         bsz = obs.shape[0]
         device = obs.device
-        b_arange = torch.arange(bsz, device=device)
 
         all_true = torch.ones(bsz, dtype=torch.bool, device=device)
         total_lp, total_ent, _ = _eval_head(
             self.action_type_head(h), masks["action_types"], atype, all_true
         )
 
+        counts = torch.bincount(atype, minlength=self.cfg.num_action_types).cpu().tolist()
+
         # ChooseVariant
-        lp, ent, _ = _eval_head(
-            self.variant_head(h), masks["variants"], arg0, atype == ActionType.CHOOSE_VARIANT
-        )
-        total_lp = total_lp + lp
-        total_ent = total_ent + ent
+        if counts[ActionType.CHOOSE_VARIANT]:
+            idx = (atype == ActionType.CHOOSE_VARIANT).nonzero(as_tuple=True)[0]
+            all_sub = torch.ones(idx.shape[0], dtype=torch.bool, device=device)
+            lp, ent, _ = _eval_head(self.variant_head(h[idx]), masks["variants"][idx], arg0[idx], all_sub)
+            total_lp = total_lp.index_add(0, idx, lp)
+            total_ent = total_ent.index_add(0, idx, ent)
 
         # Build
-        m_bld = atype == ActionType.BUILD
-        lp_f, ent_f, _ = _eval_head(self.build_fighter_head(h), masks["build_fighters"], arg0, m_bld)
-        h_cell = h + self.fighter_emb(arg0.clamp(min=0, max=self.cfg.num_fighters - 1))
-        lp_c, ent_c, _ = _eval_head(
-            self._build_cell_logits(h_cell, cell_feats), masks["build_cells"], arg1, m_bld
+        if counts[ActionType.BUILD]:
+            idx = (atype == ActionType.BUILD).nonzero(as_tuple=True)[0]
+            all_sub = torch.ones(idx.shape[0], dtype=torch.bool, device=device)
+            h_bld = h[idx]
+            a0_sub = arg0[idx]
+            lp_f, ent_f, _ = _eval_head(self.build_fighter_head(h_bld), masks["build_fighters"][idx], a0_sub, all_sub)
+            h_cell = h_bld + self.fighter_emb(a0_sub.clamp(min=0, max=self.cfg.num_fighters - 1))
+            cf_sub = cell_feats[idx] if cell_feats is not None else None
+            lp_c, ent_c, _ = _eval_head(
+                self._build_cell_logits(h_cell, cf_sub), masks["build_cells"][idx], arg1[idx], all_sub
+            )
+            total_lp = total_lp.index_add(0, idx, lp_f + lp_c)
+            total_ent = total_ent.index_add(0, idx, ent_f + ent_c)
+
+        # Tower slot head & conditional Upgrade/Ability heads
+        any_tower = (
+            counts[ActionType.UPGRADE]
+            + counts[ActionType.SELL]
+            + counts[ActionType.DOWNGRADE]
+            + counts[ActionType.USE_TOWER_ABILITY]
+            + counts[ActionType.PLACE_CHAMPION]
         )
-        total_lp = total_lp + lp_f + lp_c
-        total_ent = total_ent + ent_f + ent_c
+        if any_tower:
+            m_tower = (
+                (atype == ActionType.UPGRADE)
+                | (atype == ActionType.SELL)
+                | (atype == ActionType.DOWNGRADE)
+                | (atype == ActionType.USE_TOWER_ABILITY)
+                | (atype == ActionType.PLACE_CHAMPION)
+            )
+            idx_t = m_tower.nonzero(as_tuple=True)[0]
+            at_sub = atype[idx_t]
+            all_sub_t = torch.ones(idx_t.shape[0], dtype=torch.bool, device=device)
+            tower_mask = torch.zeros((idx_t.shape[0], self.cfg.max_towers), dtype=torch.bool, device=device)
+            tower_mask = torch.where(
+                (at_sub == ActionType.UPGRADE).unsqueeze(-1),
+                masks["upgrade_targets"][idx_t].any(dim=-1),
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.SELL).unsqueeze(-1),
+                masks["sell_towers"][idx_t],
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.DOWNGRADE).unsqueeze(-1),
+                masks["downgrade_towers"][idx_t],
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.USE_TOWER_ABILITY).unsqueeze(-1),
+                masks["tower_abilities"][idx_t].any(dim=-1),
+                tower_mask,
+            )
+            tower_mask = torch.where(
+                (at_sub == ActionType.PLACE_CHAMPION).unsqueeze(-1),
+                masks["champion_towers"][idx_t],
+                tower_mask,
+            )
+            lp_t, ent_t, _ = _eval_head(self.tower_slot_head(h[idx_t]), tower_mask, arg0[idx_t], all_sub_t)
+            total_lp = total_lp.index_add(0, idx_t, lp_t)
+            total_ent = total_ent.index_add(0, idx_t, ent_t)
 
-        # Tower slot head
-        m_upg = atype == ActionType.UPGRADE
-        m_sell = atype == ActionType.SELL
-        m_down = atype == ActionType.DOWNGRADE
-        m_ab = atype == ActionType.USE_TOWER_ABILITY
-        m_champ = atype == ActionType.PLACE_CHAMPION
-        m_tower = m_upg | m_sell | m_down | m_ab | m_champ
+            if counts[ActionType.UPGRADE]:
+                idx_u = (atype == ActionType.UPGRADE).nonzero(as_tuple=True)[0]
+                all_sub_u = torch.ones(idx_u.shape[0], dtype=torch.bool, device=device)
+                tu = arg0[idx_u].clamp(min=0, max=self.cfg.max_towers - 1)
+                h_u = h[idx_u] + self.tower_emb(tu)
+                lp_u, ent_u, _ = _eval_head(
+                    self.upgrade_target_head(h_u), masks["upgrade_targets"][idx_u, tu], arg1[idx_u], all_sub_u
+                )
+                total_lp = total_lp.index_add(0, idx_u, lp_u)
+                total_ent = total_ent.index_add(0, idx_u, ent_u)
 
-        tower_mask = torch.zeros((bsz, self.cfg.max_towers), dtype=torch.bool, device=device)
-        tower_mask = torch.where(m_upg.unsqueeze(-1), masks["upgrade_targets"].any(dim=-1), tower_mask)
-        tower_mask = torch.where(m_sell.unsqueeze(-1), masks["sell_towers"], tower_mask)
-        tower_mask = torch.where(m_down.unsqueeze(-1), masks["downgrade_towers"], tower_mask)
-        tower_mask = torch.where(m_ab.unsqueeze(-1), masks["tower_abilities"].any(dim=-1), tower_mask)
-        tower_mask = torch.where(m_champ.unsqueeze(-1), masks["champion_towers"], tower_mask)
-
-        lp_t, ent_t, _ = _eval_head(self.tower_slot_head(h), tower_mask, arg0, m_tower)
-        total_lp = total_lp + lp_t
-        total_ent = total_ent + ent_t
-
-        t_clamped = arg0.clamp(min=0, max=self.cfg.max_towers - 1)
-        h_tower = h + self.tower_emb(t_clamped)
-
-        upg_row_mask = masks["upgrade_targets"][b_arange, t_clamped]
-        lp_u, ent_u, _ = _eval_head(self.upgrade_target_head(h_tower), upg_row_mask, arg1, m_upg)
-        total_lp = total_lp + lp_u
-        total_ent = total_ent + ent_u
-
-        ab_row_mask = masks["tower_abilities"][b_arange, t_clamped]
-        lp_a, ent_a, _ = _eval_head(self.ability_head(h_tower), ab_row_mask, arg1, m_ab)
-        total_lp = total_lp + lp_a
-        total_ent = total_ent + ent_a
+            if counts[ActionType.USE_TOWER_ABILITY]:
+                idx_a = (atype == ActionType.USE_TOWER_ABILITY).nonzero(as_tuple=True)[0]
+                all_sub_a = torch.ones(idx_a.shape[0], dtype=torch.bool, device=device)
+                ta = arg0[idx_a].clamp(min=0, max=self.cfg.max_towers - 1)
+                h_a = h[idx_a] + self.tower_emb(ta)
+                lp_a, ent_a, _ = _eval_head(
+                    self.ability_head(h_a), masks["tower_abilities"][idx_a, ta], arg1[idx_a], all_sub_a
+                )
+                total_lp = total_lp.index_add(0, idx_a, lp_a)
+                total_ent = total_ent.index_add(0, idx_a, ent_a)
 
         # HireMerc, ResearchKing, ChooseSpell, Reroll
-        for head, mask_key, target_at in (
-            (self.merc_head(h), "mercs", ActionType.HIRE_MERC),
-            (self.king_head(h), "king_researches", ActionType.RESEARCH_KING),
-            (self.spell_head(h), "spells", ActionType.CHOOSE_SPELL),
-            (self.reroll_head(h), "reroll_modes", ActionType.REROLL),
+        for at_id, head, mask_key in (
+            (ActionType.HIRE_MERC, self.merc_head, "mercs"),
+            (ActionType.RESEARCH_KING, self.king_head, "king_researches"),
+            (ActionType.CHOOSE_SPELL, self.spell_head, "spells"),
+            (ActionType.REROLL, self.reroll_head, "reroll_modes"),
         ):
-            lp_k, ent_k, _ = _eval_head(head, masks[mask_key], arg0, atype == target_at)
-            total_lp = total_lp + lp_k
-            total_ent = total_ent + ent_k
+            if counts[at_id]:
+                idx = (atype == at_id).nonzero(as_tuple=True)[0]
+                all_sub = torch.ones(idx.shape[0], dtype=torch.bool, device=device)
+                lp_k, ent_k, _ = _eval_head(head(h[idx]), masks[mask_key][idx], arg0[idx], all_sub)
+                total_lp = total_lp.index_add(0, idx, lp_k)
+                total_ent = total_ent.index_add(0, idx, ent_k)
 
         return total_lp, total_ent, value
 
@@ -533,9 +634,9 @@ class Ltd2ActorCritic(nn.Module):
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Unmasked supervised cross-entropy across active heads + value MSE for BC pretraining."""
         h, cell_feats = self.encode_with_spatial(obs)
-        val_pred = self.value_head(h).squeeze(-1)
+        val_pred = self.value_head(h).squeeze(-1).float()
 
-        ce_type = F.cross_entropy(self.action_type_head(h), atype)
+        ce_type = F.cross_entropy(self.action_type_head(h).float(), atype)
         total_sub_ce = torch.zeros_like(ce_type)
         total_sub_cnt = 0
 
@@ -544,7 +645,7 @@ class Ltd2ActorCritic(nn.Module):
             if active.any():
                 idx = active.nonzero(as_tuple=False).squeeze(-1)
                 valid_t = target[idx].clamp(min=0, max=logits.shape[-1] - 1)
-                total_sub_ce = total_sub_ce + F.cross_entropy(logits[idx], valid_t, reduction="sum")
+                total_sub_ce = total_sub_ce + F.cross_entropy(logits[idx].float(), valid_t, reduction="sum")
                 total_sub_cnt += int(idx.numel())
 
         _add_ce(self.variant_head(h), arg0, atype == ActionType.CHOOSE_VARIANT)

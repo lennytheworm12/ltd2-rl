@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
@@ -63,6 +64,7 @@ class PPOConfig:
     snapshot_every: int = 25
     max_snapshots: int = 12
     log_every: int = 5
+    use_amp: bool = False
 
 
 def _select_device(device: str) -> torch.device:
@@ -91,9 +93,18 @@ def _compute_gae_segment(
         next_val = v
 
 
-def _stack_batch(samples: list[dict[str, Any]], mask_keys: tuple[str, ...]) -> dict[str, np.ndarray]:
+def _stack_batch(
+    samples: list[dict[str, Any]],
+    rollout_states: list[dict[str, np.ndarray]],
+    mask_keys: tuple[str, ...],
+) -> dict[str, np.ndarray]:
+    n = len(samples)
+    step_idx = np.asarray([s["step_idx"] for s in samples], dtype=np.int64)
+    env_idx = np.asarray([s["env_idx"] for s in samples], dtype=np.int64)
+    obs_dim = rollout_states[0]["obs"].shape[1]
+    obs_out = np.empty((n, obs_dim), dtype=np.float32)
     out: dict[str, Any] = {
-        "obs": np.stack([s["obs"] for s in samples], axis=0).astype(np.float32),
+        "obs": obs_out,
         "atype": np.asarray([s["atype"] for s in samples], dtype=np.int64),
         "arg0": np.asarray([s["arg0"] for s in samples], dtype=np.int64),
         "arg1": np.asarray([s["arg1"] for s in samples], dtype=np.int64),
@@ -102,7 +113,27 @@ def _stack_batch(samples: list[dict[str, Any]], mask_keys: tuple[str, ...]) -> d
         "return": np.asarray([s["return"] for s in samples], dtype=np.float32),
     }
     for k in mask_keys:
-        out[k] = np.stack([s["masks"][k] for s in samples], axis=0)
+        sample0 = rollout_states[0][k]
+        out[k] = np.empty((n, *sample0.shape[1:]), dtype=sample0.dtype)
+
+    if n > 0:
+        # Gather per-step slices once in step order rather than copying obs + 13 masks per transition.
+        order = np.argsort(step_idx, kind="stable")
+        s_sorted = step_idx[order]
+        e_sorted = env_idx[order]
+        counts = np.bincount(s_sorted, minlength=len(rollout_states))
+        pos = 0
+        for t, cnt in enumerate(counts):
+            c = int(cnt)
+            if c == 0:
+                continue
+            dst = order[pos : pos + c]
+            e = e_sorted[pos : pos + c]
+            st = rollout_states[t]
+            obs_out[dst] = st["obs"][e]
+            for k in mask_keys:
+                out[k][dst] = st[k][e]
+            pos += c
     return out
 
 
@@ -134,6 +165,13 @@ def _sample_env_opponent(
 def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     """Runs multi-agent self-play PPO with PFSP league snapshots, evals, and resume support."""
     dev = _select_device(cfg.device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (cfg.use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
     torch.manual_seed(cfg.base_seed)
     rng = np.random.default_rng(cfg.base_seed)
 
@@ -249,25 +287,32 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         pending: list[dict[int, dict[str, Any]]] = [{} for _ in range(n_envs)]
         active_traces: dict[tuple[int, int], list[dict[str, Any]]] = {}
         finished_samples: list[dict[str, Any]] = []
+        rollout_states: list[dict[str, np.ndarray]] = []
         ep_finished = 0
         ep_waves_sum = 0
         action_counts = np.zeros(len(ActionType), dtype=np.int64)
 
         model.eval()
         for _step in range(cfg.rollout_steps):
+            step_idx = len(rollout_states)
+            rollout_states.append(state)
             obs_np = state["obs"]
             slots_np = state["current_slots"]
             obs_t = torch.as_tensor(obs_np, device=dev, dtype=torch.float32)
             masks_t = masks_np_to_torch(state, dev)
 
-            with torch.no_grad():
-                at_t, a0_t, a1_t, lp_t, _ent_t, val_t = model.act(obs_t, masks_t, deterministic=False)
+            with torch.inference_mode(), amp_ctx:
+                at_t, a0_t, a1_t, lp_t, _ent_t, val_t = model.act(
+                    obs_t, masks_t, deterministic=False, need_entropy=False
+                )
 
-            at_np = at_t.cpu().numpy().astype(np.uint8)
-            a0_np = a0_t.cpu().numpy().astype(np.int32)
-            a1_np = a1_t.cpu().numpy().astype(np.int32)
-            lp_np = lp_t.cpu().numpy().astype(np.float32)
-            val_np = val_t.cpu().numpy().astype(np.float32)
+            act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+            meta_cpu = torch.stack([lp_t, val_t], dim=-1).cpu().numpy()
+            at_np = act_cpu[:, 0].astype(np.uint8)
+            a0_np = act_cpu[:, 1].astype(np.int32)
+            a1_np = act_cpu[:, 2].astype(np.int32)
+            lp_np = meta_cpu[:, 0]
+            val_np = meta_cpu[:, 1]
 
             use_heur = np.zeros(n_envs, dtype=bool)
             league_indices: dict[str, list[int]] = {}
@@ -294,21 +339,19 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         a1_np[i] = h_a1[i]
 
             if league_indices:
-                with torch.no_grad():
+                with torch.inference_mode(), amp_ctx:
                     for opp_name, idxs in league_indices.items():
                         opp_model = pool.get_model(opp_name, dev)
                         idx_t = torch.as_tensor(idxs, device=dev, dtype=torch.long)
                         sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
                         oat, oa0, oa1, _, _, _ = opp_model.act(
-                            obs_t[idx_t], sub_masks, deterministic=False
+                            obs_t[idx_t], sub_masks, deterministic=False, need_entropy=False
                         )
-                        oat_np = oat.cpu().numpy()
-                        oa0_np = oa0.cpu().numpy()
-                        oa1_np = oa1.cpu().numpy()
+                        oact_cpu = torch.stack([oat, oa0, oa1], dim=-1).cpu().numpy()
                         for pos, ei in enumerate(idxs):
-                            at_np[ei] = oat_np[pos]
-                            a0_np[ei] = oa0_np[pos]
-                            a1_np[ei] = oa1_np[pos]
+                            at_np[ei] = oact_cpu[pos, 0]
+                            a0_np[ei] = oact_cpu[pos, 1]
+                            a1_np[ei] = oact_cpu[pos, 2]
 
             for i in range(n_envs):
                 if is_opp_turn[i]:
@@ -320,8 +363,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     tr = active_traces.setdefault((i, slot), [])
                     tr.append(prev)
                 pending[i][slot] = {
-                    "obs": obs_np[i].copy(),
-                    "masks": {k: state[k][i].copy() for k in mask_keys},
+                    "step_idx": step_idx,
+                    "env_idx": i,
                     "atype": int(at_np[i]),
                     "arg0": int(a0_np[i]),
                     "arg1": int(a1_np[i]),
@@ -371,9 +414,10 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
 
             state = next_state
 
-        with torch.no_grad():
+        with torch.inference_mode(), amp_ctx:
             cur_vals = (
                 model.value(torch.as_tensor(state["obs"], device=dev, dtype=torch.float32))
+                .float()
                 .cpu()
                 .numpy()
             )
@@ -388,7 +432,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 _compute_gae_segment(tr, 0.0, False, cfg.gamma, cfg.gae_lambda)
                 finished_samples.extend(tr)
 
-        batch_np = _stack_batch(finished_samples, mask_keys)
+        batch_np = _stack_batch(finished_samples, rollout_states, mask_keys)
+        rollout_states.clear()
         n_samples = len(finished_samples)
         adv = batch_np["advantage"]
         if n_samples > 1:
@@ -416,22 +461,23 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             for start in range(0, n_samples, mb_size):
                 idx = perm[start : start + mb_size]
                 mb_masks = {k: v[idx] for k, v in masks_b.items()}
-                new_lp, ent, val = model.evaluate_actions(
-                    obs_b[idx], mb_masks, at_b[idx], a0_b[idx], a1_b[idx]
-                )
-                ratio = (new_lp - old_lp_b[idx]).exp()
-                surr1 = ratio * adv_b[idx]
-                surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_b[idx]
-                pg_loss = -torch.min(surr1, surr2).mean()
-                vf_loss = F.mse_loss(val, ret_b[idx])
-                ent_loss = ent.mean()
+                with amp_ctx:
+                    new_lp, ent, val = model.evaluate_actions(
+                        obs_b[idx], mb_masks, at_b[idx], a0_b[idx], a1_b[idx]
+                    )
+                    ratio = (new_lp - old_lp_b[idx]).exp()
+                    surr1 = ratio * adv_b[idx]
+                    surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_b[idx]
+                    pg_loss = -torch.min(surr1, surr2).mean()
+                    vf_loss = F.mse_loss(val, ret_b[idx])
+                    ent_loss = ent.mean()
 
-                loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
-                kl_val = 0.0
-                if ref_model is not None and cfg.bc_kl_coef > 0.0:
-                    kl = model.kl_action_type_to(ref_model, obs_b[idx], mb_masks)
-                    loss = loss + cfg.bc_kl_coef * kl
-                    kl_val = float(kl.item())
+                    loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
+                    kl_val = 0.0
+                    if ref_model is not None and cfg.bc_kl_coef > 0.0:
+                        kl = model.kl_action_type_to(ref_model, obs_b[idx], mb_masks)
+                        loss = loss + cfg.bc_kl_coef * kl
+                        kl_val = float(kl.item())
 
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite PPO loss at update {upd}: {loss.item()}")
@@ -467,6 +513,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 games=cfg.eval_games,
                 device=str(dev),
                 max_waves=cfg.max_waves,
+                use_amp=cfg.use_amp,
             )
             eval_wr = float(ev_res["win_rate"])
             pool.record_match(HEURISTIC_OPPONENT, eval_wr, k_factor=24.0)
@@ -568,9 +615,17 @@ def evaluate_vs_heuristic(
     max_waves: int = 21,
     base_seed: int = 5000,
     deterministic: bool = True,
+    use_amp: bool = False,
 ) -> dict[str, Any]:
     """Evaluates `model` against Rust `HeuristicBot` equally from West and East sides."""
     dev = _select_device(device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
     model = model.to(dev).eval()
     vec = ltd2_env_rs.PyVecEnv(
         map_dir,
@@ -589,11 +644,15 @@ def evaluate_vs_heuristic(
     while not bool(done_flags.all()) and guard < 15_000:
         obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
         masks_t = masks_np_to_torch(state, dev)
-        at_t, a0_t, a1_t, _, _, _ = model.act(obs_t, masks_t, deterministic=deterministic)
+        with torch.inference_mode(), amp_ctx:
+            at_t, a0_t, a1_t, _, _, _ = model.act(
+                obs_t, masks_t, deterministic=deterministic, need_entropy=False
+            )
 
-        at_np = at_t.cpu().numpy().astype(np.uint8)
-        a0_np = a0_t.cpu().numpy().astype(np.int32)
-        a1_np = a1_t.cpu().numpy().astype(np.int32)
+        act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+        at_np = act_cpu[:, 0].astype(np.uint8)
+        a0_np = act_cpu[:, 1].astype(np.int32)
+        a1_np = act_cpu[:, 2].astype(np.int32)
         h_at, h_a0, h_a1 = vec.heuristic_actions()
 
         slots = state["current_slots"]

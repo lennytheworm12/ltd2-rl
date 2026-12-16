@@ -37,6 +37,7 @@ def main() -> None:
     p.add_argument("--max-snapshots", type=int, default=12)
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--device", default="auto")
+    p.add_argument("--amp", dest="use_amp", action="store_true", default=False)
     args = p.parse_args()
 
     cfg = PPOConfig(
@@ -66,6 +67,7 @@ def main() -> None:
         max_snapshots=args.max_snapshots,
         log_every=args.log_every,
         device=args.device,
+        use_amp=args.use_amp,
     )
     _model, hist = train_ppo(cfg)
     print(json.dumps({"updates_recorded": len(hist), "last": hist[-1] if hist else None}, indent=2))
