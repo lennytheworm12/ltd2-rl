@@ -174,9 +174,17 @@ class PolicyConfig:
         )
 
 
-def _safe_masked_logits(logits: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _safe_masked_logits(
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    temperature: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Masks invalid entries safely without creating all-masked NaN rows."""
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0, got {temperature}")
     logits_f32 = logits.float()
+    if temperature != 1.0:
+        logits_f32 = logits_f32 / temperature
     has_valid = mask.any(dim=-1)
     safe_mask = torch.where(has_valid.unsqueeze(-1), mask, torch.ones_like(mask))
     masked = logits_f32.masked_fill(~safe_mask, -1e9)
@@ -188,9 +196,10 @@ def _sample_or_argmax(
     mask: torch.Tensor,
     deterministic: bool,
     need_entropy: bool = True,
+    temperature: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Samples (or takes argmax) from a safely masked categorical distribution via Gumbel-max."""
-    masked_logits, has_valid = _safe_masked_logits(logits, mask)
+    masked_logits, has_valid = _safe_masked_logits(logits, mask, temperature=temperature)
     log_probs = F.log_softmax(masked_logits, dim=-1)
     if deterministic:
         idx = torch.argmax(masked_logits, dim=-1)
@@ -209,10 +218,14 @@ def _sample_or_argmax(
 
 
 def _eval_head(
-    logits: torch.Tensor, mask: torch.Tensor, target: torch.Tensor, active: torch.Tensor
+    logits: torch.Tensor,
+    mask: torch.Tensor,
+    target: torch.Tensor,
+    active: torch.Tensor,
+    temperature: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Computes masked log-prob, entropy, and cross-entropy loss for selected rows."""
-    masked_logits, has_valid = _safe_masked_logits(logits, mask)
+    masked_logits, has_valid = _safe_masked_logits(logits, mask, temperature=temperature)
     log_probs = F.log_softmax(masked_logits, dim=-1)
     probs = log_probs.exp()
     safe_target = target.clamp(min=0, max=logits.shape[-1] - 1)
@@ -329,6 +342,7 @@ class Ltd2ActorCritic(nn.Module):
         masks: dict[str, torch.Tensor],
         deterministic: bool = False,
         need_entropy: bool = True,
+        temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Samples a guaranteed-legal factored action `(atype, arg0, arg1, log_prob, entropy, value)`."""
         h, cell_feats = self.encode_with_spatial(obs)
@@ -338,7 +352,11 @@ class Ltd2ActorCritic(nn.Module):
 
         at_logits = self.action_type_head(h)
         atype, total_lp, total_ent = _sample_or_argmax(
-            at_logits, masks["action_types"], deterministic, need_entropy=need_entropy
+            at_logits,
+            masks["action_types"],
+            deterministic,
+            need_entropy=need_entropy,
+            temperature=temperature,
         )
 
         arg0 = torch.zeros(bsz, dtype=torch.long, device=device)
@@ -355,6 +373,7 @@ class Ltd2ActorCritic(nn.Module):
                 masks["variants"][idx],
                 deterministic,
                 need_entropy=need_entropy,
+                temperature=temperature,
             )
             arg0[idx] = v_idx
             total_lp[idx] += v_lp
@@ -370,6 +389,7 @@ class Ltd2ActorCritic(nn.Module):
                 masks["build_fighters"][idx],
                 deterministic,
                 need_entropy=need_entropy,
+                temperature=temperature,
             )
             h_cell = h_bld + self.fighter_emb(f_idx.clamp(max=self.cfg.num_fighters - 1))
             cf_sub = cell_feats[idx] if cell_feats is not None else None
@@ -378,6 +398,7 @@ class Ltd2ActorCritic(nn.Module):
                 masks["build_cells"][idx],
                 deterministic,
                 need_entropy=need_entropy,
+                temperature=temperature,
             )
             arg0[idx] = f_idx
             arg1[idx] = c_idx
@@ -434,6 +455,7 @@ class Ltd2ActorCritic(nn.Module):
                 tower_mask,
                 deterministic,
                 need_entropy=need_entropy,
+                temperature=temperature,
             )
             arg0[idx_t] = t_idx
             total_lp[idx_t] += t_lp
@@ -449,6 +471,7 @@ class Ltd2ActorCritic(nn.Module):
                     masks["upgrade_targets"][idx_u, tu],
                     deterministic,
                     need_entropy=need_entropy,
+                    temperature=temperature,
                 )
                 arg1[idx_u] = u_idx
                 total_lp[idx_u] += u_lp
@@ -464,6 +487,7 @@ class Ltd2ActorCritic(nn.Module):
                     masks["tower_abilities"][idx_a, ta],
                     deterministic,
                     need_entropy=need_entropy,
+                    temperature=temperature,
                 )
                 arg1[idx_a] = a_idx
                 total_lp[idx_a] += a_lp
@@ -484,6 +508,7 @@ class Ltd2ActorCritic(nn.Module):
                     masks[mask_key][idx],
                     deterministic,
                     need_entropy=need_entropy,
+                    temperature=temperature,
                 )
                 arg0[idx] = si
                 total_lp[idx] += slp
@@ -499,6 +524,7 @@ class Ltd2ActorCritic(nn.Module):
         atype: torch.Tensor,
         arg0: torch.Tensor,
         arg1: torch.Tensor,
+        temperature: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Evaluates `(log_prob, entropy, value)` for a batch of actions."""
         h, cell_feats = self.encode_with_spatial(obs)
@@ -508,7 +534,7 @@ class Ltd2ActorCritic(nn.Module):
 
         all_true = torch.ones(bsz, dtype=torch.bool, device=device)
         total_lp, total_ent, _ = _eval_head(
-            self.action_type_head(h), masks["action_types"], atype, all_true
+            self.action_type_head(h), masks["action_types"], atype, all_true, temperature=temperature
         )
 
         counts = torch.bincount(atype, minlength=self.cfg.num_action_types).cpu().tolist()
@@ -517,7 +543,13 @@ class Ltd2ActorCritic(nn.Module):
         if counts[ActionType.CHOOSE_VARIANT]:
             idx = (atype == ActionType.CHOOSE_VARIANT).nonzero(as_tuple=True)[0]
             all_sub = torch.ones(idx.shape[0], dtype=torch.bool, device=device)
-            lp, ent, _ = _eval_head(self.variant_head(h[idx]), masks["variants"][idx], arg0[idx], all_sub)
+            lp, ent, _ = _eval_head(
+                self.variant_head(h[idx]),
+                masks["variants"][idx],
+                arg0[idx],
+                all_sub,
+                temperature=temperature,
+            )
             total_lp = total_lp.index_add(0, idx, lp)
             total_ent = total_ent.index_add(0, idx, ent)
 
@@ -527,11 +559,21 @@ class Ltd2ActorCritic(nn.Module):
             all_sub = torch.ones(idx.shape[0], dtype=torch.bool, device=device)
             h_bld = h[idx]
             a0_sub = arg0[idx]
-            lp_f, ent_f, _ = _eval_head(self.build_fighter_head(h_bld), masks["build_fighters"][idx], a0_sub, all_sub)
+            lp_f, ent_f, _ = _eval_head(
+                self.build_fighter_head(h_bld),
+                masks["build_fighters"][idx],
+                a0_sub,
+                all_sub,
+                temperature=temperature,
+            )
             h_cell = h_bld + self.fighter_emb(a0_sub.clamp(min=0, max=self.cfg.num_fighters - 1))
             cf_sub = cell_feats[idx] if cell_feats is not None else None
             lp_c, ent_c, _ = _eval_head(
-                self._build_cell_logits(h_cell, cf_sub), masks["build_cells"][idx], arg1[idx], all_sub
+                self._build_cell_logits(h_cell, cf_sub),
+                masks["build_cells"][idx],
+                arg1[idx],
+                all_sub,
+                temperature=temperature,
             )
             total_lp = total_lp.index_add(0, idx, lp_f + lp_c)
             total_ent = total_ent.index_add(0, idx, ent_f + ent_c)
@@ -581,7 +623,13 @@ class Ltd2ActorCritic(nn.Module):
                 masks["champion_towers"][idx_t],
                 tower_mask,
             )
-            lp_t, ent_t, _ = _eval_head(self.tower_slot_head(h[idx_t]), tower_mask, arg0[idx_t], all_sub_t)
+            lp_t, ent_t, _ = _eval_head(
+                self.tower_slot_head(h[idx_t]),
+                tower_mask,
+                arg0[idx_t],
+                all_sub_t,
+                temperature=temperature,
+            )
             total_lp = total_lp.index_add(0, idx_t, lp_t)
             total_ent = total_ent.index_add(0, idx_t, ent_t)
 
@@ -591,7 +639,11 @@ class Ltd2ActorCritic(nn.Module):
                 tu = arg0[idx_u].clamp(min=0, max=self.cfg.max_towers - 1)
                 h_u = h[idx_u] + self.tower_emb(tu)
                 lp_u, ent_u, _ = _eval_head(
-                    self.upgrade_target_head(h_u), masks["upgrade_targets"][idx_u, tu], arg1[idx_u], all_sub_u
+                    self.upgrade_target_head(h_u),
+                    masks["upgrade_targets"][idx_u, tu],
+                    arg1[idx_u],
+                    all_sub_u,
+                    temperature=temperature,
                 )
                 total_lp = total_lp.index_add(0, idx_u, lp_u)
                 total_ent = total_ent.index_add(0, idx_u, ent_u)
@@ -602,7 +654,11 @@ class Ltd2ActorCritic(nn.Module):
                 ta = arg0[idx_a].clamp(min=0, max=self.cfg.max_towers - 1)
                 h_a = h[idx_a] + self.tower_emb(ta)
                 lp_a, ent_a, _ = _eval_head(
-                    self.ability_head(h_a), masks["tower_abilities"][idx_a, ta], arg1[idx_a], all_sub_a
+                    self.ability_head(h_a),
+                    masks["tower_abilities"][idx_a, ta],
+                    arg1[idx_a],
+                    all_sub_a,
+                    temperature=temperature,
                 )
                 total_lp = total_lp.index_add(0, idx_a, lp_a)
                 total_ent = total_ent.index_add(0, idx_a, ent_a)
@@ -617,11 +673,48 @@ class Ltd2ActorCritic(nn.Module):
             if counts[at_id]:
                 idx = (atype == at_id).nonzero(as_tuple=True)[0]
                 all_sub = torch.ones(idx.shape[0], dtype=torch.bool, device=device)
-                lp_k, ent_k, _ = _eval_head(head(h[idx]), masks[mask_key][idx], arg0[idx], all_sub)
+                lp_k, ent_k, _ = _eval_head(
+                    head(h[idx]),
+                    masks[mask_key][idx],
+                    arg0[idx],
+                    all_sub,
+                    temperature=temperature,
+                )
                 total_lp = total_lp.index_add(0, idx, lp_k)
                 total_ent = total_ent.index_add(0, idx, ent_k)
 
         return total_lp, total_ent, value
+
+    def masked_distillation_loss(
+        self,
+        obs: torch.Tensor,
+        masks: dict[str, torch.Tensor],
+        atype: torch.Tensor,
+        arg0: torch.Tensor,
+        arg1: torch.Tensor,
+        weights: torch.Tensor | None = None,
+        value_target: torch.Tensor | None = None,
+        value_coef: float = 0.25,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Computes weighted forward-KL distillation NLL over masked factored targets."""
+        lp, ent, val = self.evaluate_actions(obs, masks, atype, arg0, arg1)
+        if weights is not None:
+            w = weights.float().clamp_min(0.0)
+            nll = -(lp * w).sum() / w.sum().clamp_min(1e-8)
+        else:
+            nll = -lp.mean()
+        loss = nll
+        v_loss_val = 0.0
+        if value_target is not None and value_coef > 0.0:
+            v_loss = F.mse_loss(val, value_target.float())
+            loss = loss + value_coef * v_loss
+            v_loss_val = float(v_loss.item())
+        return loss, {
+            "loss": float(loss.item()),
+            "nll": float(nll.item()),
+            "v_loss": v_loss_val,
+            "entropy": float(ent.mean().item()),
+        }
 
     def bc_loss(
         self,

@@ -23,11 +23,36 @@ def main() -> None:
     p.add_argument("--spatial-channels", type=int, default=48)
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=None)
+    p.add_argument("--ent-coef", type=float, default=0.01)
+    p.add_argument("--ent-coef-end", type=float, default=None)
+    p.add_argument("--minibatch-size", type=int, default=256)
+    p.add_argument("--ppo-epochs", type=int, default=4)
     p.add_argument("--self-play-prob", type=float, default=0.50)
     p.add_argument("--league-prob", type=float, default=0.30)
     p.add_argument("--heuristic-prob", type=float, default=0.20)
     p.add_argument("--init", default=None, help="Optional initial BC/PPO checkpoint (.pt)")
-    p.add_argument("--bc-kl", type=float, default=0.0, help="Optional KL penalty toward --init")
+    p.add_argument("--bc-kl", type=float, default=0.0, help="Initial KL penalty toward --init")
+    p.add_argument("--bc-kl-end", type=float, default=0.0, help="Target KL penalty after decay")
+    p.add_argument(
+        "--bc-kl-decay-updates",
+        type=int,
+        default=None,
+        help="Linearly anneal --bc-kl down to --bc-kl-end by this update",
+    )
+    p.add_argument("--temp-start", type=float, default=1.0)
+    p.add_argument("--temp-end", type=float, default=1.0)
+    p.add_argument(
+        "--no-peer-only-value",
+        dest="peer_only_value_loss",
+        action="store_false",
+        default=True,
+    )
+    p.add_argument(
+        "--no-eval-vs-init",
+        dest="eval_vs_init",
+        action="store_false",
+        default=True,
+    )
     p.add_argument("--out", default=None, help="Optional final PPO checkpoint (.pt)")
     p.add_argument("--run-dir", default=None, help="Directory for metrics.jsonl, league.json, best/latest checkpoints")
     p.add_argument("--resume", action="store_true", help="Resume from <run-dir>/checkpoints/latest.pt")
@@ -37,6 +62,7 @@ def main() -> None:
     p.add_argument("--max-snapshots", type=int, default=12)
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--device", default="auto")
+    p.add_argument("--threads", type=int, default=None, help="Cap Rust simulation worker threads")
     p.add_argument("--amp", dest="use_amp", action="store_true", default=False)
     args = p.parse_args()
 
@@ -46,6 +72,10 @@ def main() -> None:
         num_envs=args.num_envs,
         rollout_steps=args.rollout_steps,
         total_updates=args.updates,
+        minibatch_size=args.minibatch_size,
+        ppo_epochs=args.ppo_epochs,
+        ent_coef=args.ent_coef,
+        ent_coef_end=args.ent_coef_end,
         max_waves=args.max_waves,
         hidden_dim=args.hidden_dim,
         num_blocks=args.num_blocks,
@@ -57,6 +87,12 @@ def main() -> None:
         league_prob=args.league_prob,
         heuristic_prob=args.heuristic_prob,
         bc_kl_coef=args.bc_kl,
+        bc_kl_end=args.bc_kl_end,
+        bc_kl_decay_updates=args.bc_kl_decay_updates,
+        temp_start=args.temp_start,
+        temp_end=args.temp_end,
+        peer_only_value_loss=args.peer_only_value_loss,
+        eval_vs_init=args.eval_vs_init,
         init_ckpt=args.init,
         out_ckpt=args.out,
         run_dir=args.run_dir,
@@ -68,6 +104,7 @@ def main() -> None:
         log_every=args.log_every,
         device=args.device,
         use_amp=args.use_amp,
+        num_threads=args.threads,
     )
     _model, hist = train_ppo(cfg)
     print(json.dumps({"updates_recorded": len(hist), "last": hist[-1] if hist else None}, indent=2))

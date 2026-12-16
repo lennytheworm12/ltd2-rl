@@ -38,8 +38,15 @@ class PPOConfig:
     gae_lambda: float = 0.95
     clip_eps: float = 0.2
     ent_coef: float = 0.01
+    ent_coef_end: float | None = None
     vf_coef: float = 0.5
     bc_kl_coef: float = 0.0
+    bc_kl_end: float = 0.0
+    bc_kl_decay_updates: int | None = None
+    temp_start: float = 1.0
+    temp_end: float = 1.0
+    peer_only_value_loss: bool = True
+    eval_vs_init: bool = True
     lr: float = 3e-4
     lr_end: float | None = None
     max_grad_norm: float = 0.5
@@ -65,6 +72,7 @@ class PPOConfig:
     max_snapshots: int = 12
     log_every: int = 5
     use_amp: bool = False
+    num_threads: int | None = None
 
 
 def _select_device(device: str) -> torch.device:
@@ -111,6 +119,7 @@ def _stack_batch(
         "log_prob": np.asarray([s["log_prob"] for s in samples], dtype=np.float32),
         "advantage": np.asarray([s["advantage"] for s in samples], dtype=np.float32),
         "return": np.asarray([s["return"] for s in samples], dtype=np.float32),
+        "is_peer": np.asarray([s.get("is_peer", True) for s in samples], dtype=bool),
     }
     for k in mask_keys:
         sample0 = rollout_states[0][k]
@@ -188,6 +197,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     start_update = 0
     total_env_steps = 0
     best_eval_wr = -1.0
+    best_eval_bc_wr = -1.0
     resumed_opt_state: dict[str, Any] | None = None
 
     if cfg.resume and latest_path is not None and latest_path.exists():
@@ -195,6 +205,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         start_update = int(extra.get("update", 0))
         total_env_steps = int(extra.get("total_env_steps", 0))
         best_eval_wr = float(extra.get("best_eval_wr", -1.0))
+        best_eval_bc_wr = float(extra.get("best_eval_bc_wr", -1.0))
         resumed_opt_state = extra.get("optimizer_state")
     elif cfg.init_ckpt:
         model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
@@ -218,7 +229,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         pool = OpponentPool(max_snapshots=cfg.max_snapshots)
 
     ref_model: Ltd2ActorCritic | None = None
-    if cfg.bc_kl_coef > 0.0 and cfg.init_ckpt:
+    if cfg.init_ckpt and (cfg.bc_kl_coef > 0.0 or cfg.eval_vs_init):
         ref_model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
         ref_model.eval()
         for p in ref_model.parameters():
@@ -241,6 +252,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         max_waves=cfg.max_waves,
         king_hp_shaping_weight=cfg.king_hp_shaping_weight,
         auto_reset=True,
+        num_threads=cfg.num_threads,
     )
 
     state = vec.reset_all()
@@ -276,13 +288,28 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
 
     for upd in range(start_update + 1, cfg.total_updates + 1):
         upd_t0 = time.perf_counter()
+        upd_frac = min(1.0, (upd - 1) / max(1, cfg.total_updates - 1)) if cfg.total_updates > 1 else 0.0
         if cfg.lr_end is not None and cfg.total_updates > 1:
-            frac = min(1.0, (upd - 1) / max(1, cfg.total_updates - 1))
-            cur_lr = cfg.lr + (cfg.lr_end - cfg.lr) * frac
+            cur_lr = cfg.lr + (cfg.lr_end - cfg.lr) * upd_frac
             for pg in opt.param_groups:
                 pg["lr"] = cur_lr
         else:
             cur_lr = float(opt.param_groups[0]["lr"])
+
+        cur_ent_coef = (
+            cfg.ent_coef
+            if cfg.ent_coef_end is None
+            else cfg.ent_coef + (cfg.ent_coef_end - cfg.ent_coef) * upd_frac
+        )
+        cur_temp = cfg.temp_start + (cfg.temp_end - cfg.temp_start) * upd_frac
+        if cfg.bc_kl_decay_updates is not None and cfg.bc_kl_decay_updates > 0:
+            if cfg.bc_kl_decay_updates <= 1:
+                kl_frac = 1.0
+            else:
+                kl_frac = min(1.0, (upd - 1) / float(cfg.bc_kl_decay_updates - 1))
+            cur_bc_kl = cfg.bc_kl_coef + (cfg.bc_kl_end - cfg.bc_kl_coef) * kl_frac
+        else:
+            cur_bc_kl = cfg.bc_kl_coef
 
         pending: list[dict[int, dict[str, Any]]] = [{} for _ in range(n_envs)]
         active_traces: dict[tuple[int, int], list[dict[str, Any]]] = {}
@@ -303,7 +330,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
 
             with torch.inference_mode(), amp_ctx:
                 at_t, a0_t, a1_t, lp_t, _ent_t, val_t = model.act(
-                    obs_t, masks_t, deterministic=False, need_entropy=False
+                    obs_t, masks_t, deterministic=False, need_entropy=False, temperature=cur_temp
                 )
 
             act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
@@ -371,6 +398,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     "log_prob": float(lp_np[i]),
                     "value": float(val_np[i]),
                     "reward": 0.0,
+                    "is_peer": env_match[i][0] != "heuristic",
                 }
 
             next_state = vec.step_all(at_np, a0_np, a1_np)
@@ -446,6 +474,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         old_lp_b = torch.from_numpy(batch_np["log_prob"]).to(dev)
         adv_b = torch.from_numpy(adv).to(dev)
         ret_b = torch.from_numpy(batch_np["return"]).to(dev)
+        peer_b = torch.from_numpy(batch_np["is_peer"]).to(dev)
         masks_b = {k: torch.from_numpy(batch_np[k]).to(dev) for k in mask_keys}
 
         model.train()
@@ -453,31 +482,50 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         vf_sum = 0.0
         ent_sum = 0.0
         kl_sum = 0.0
+        n_kl = 0
         n_mb = 0
         mb_size = min(cfg.minibatch_size, n_samples)
 
-        for _ep in range(cfg.ppo_epochs):
+        for ep_idx in range(cfg.ppo_epochs):
             perm = torch.randperm(n_samples, device=dev)
-            for start in range(0, n_samples, mb_size):
+            for mb_idx, start in enumerate(range(0, n_samples, mb_size)):
                 idx = perm[start : start + mb_size]
                 mb_masks = {k: v[idx] for k, v in masks_b.items()}
                 with amp_ctx:
                     new_lp, ent, val = model.evaluate_actions(
-                        obs_b[idx], mb_masks, at_b[idx], a0_b[idx], a1_b[idx]
+                        obs_b[idx],
+                        mb_masks,
+                        at_b[idx],
+                        a0_b[idx],
+                        a1_b[idx],
+                        temperature=cur_temp,
                     )
                     ratio = (new_lp - old_lp_b[idx]).exp()
                     surr1 = ratio * adv_b[idx]
                     surr2 = ratio.clamp(1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * adv_b[idx]
                     pg_loss = -torch.min(surr1, surr2).mean()
-                    vf_loss = F.mse_loss(val, ret_b[idx])
+                    if cfg.peer_only_value_loss:
+                        peer_m = peer_b[idx]
+                        if bool(peer_m.any()):
+                            vf_loss = F.mse_loss(val[peer_m], ret_b[idx][peer_m])
+                        else:
+                            vf_loss = F.mse_loss(val, ret_b[idx])
+                    else:
+                        vf_loss = F.mse_loss(val, ret_b[idx])
                     ent_loss = ent.mean()
 
-                    loss = pg_loss + cfg.vf_coef * vf_loss - cfg.ent_coef * ent_loss
-                    kl_val = 0.0
-                    if ref_model is not None and cfg.bc_kl_coef > 0.0:
+                    loss = pg_loss + cfg.vf_coef * vf_loss - cur_ent_coef * ent_loss
+                    if ref_model is not None and cur_bc_kl > 0.0:
                         kl = model.kl_action_type_to(ref_model, obs_b[idx], mb_masks)
-                        loss = loss + cfg.bc_kl_coef * kl
-                        kl_val = float(kl.item())
+                        loss = loss + cur_bc_kl * kl
+                        kl_sum += float(kl.item())
+                        n_kl += 1
+                    elif ref_model is not None and ep_idx == 0 and mb_idx == 0:
+                        with torch.no_grad():
+                            kl_sum += float(
+                                model.kl_action_type_to(ref_model, obs_b[idx], mb_masks).item()
+                            )
+                            n_kl += 1
 
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite PPO loss at update {upd}: {loss.item()}")
@@ -490,7 +538,6 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 pg_sum += float(pg_loss.item())
                 vf_sum += float(vf_loss.item())
                 ent_sum += float(ent_loss.item())
-                kl_sum += kl_val
                 n_mb += 1
 
         upd_elapsed = max(1e-6, time.perf_counter() - upd_t0)
@@ -505,6 +552,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         }
 
         eval_wr: float | None = None
+        eval_bc_wr: float | None = None
         if cfg.eval_every > 0 and (upd % cfg.eval_every == 0 or upd == cfg.total_updates):
             ev_res = evaluate_vs_heuristic(
                 model=model,
@@ -514,6 +562,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 device=str(dev),
                 max_waves=cfg.max_waves,
                 use_amp=cfg.use_amp,
+                num_threads=cfg.num_threads,
             )
             eval_wr = float(ev_res["win_rate"])
             pool.record_match(HEURISTIC_OPPONENT, eval_wr, k_factor=24.0)
@@ -527,9 +576,38 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         "update": upd,
                         "total_env_steps": total_env_steps,
                         "best_eval_wr": best_eval_wr,
+                        "best_eval_bc_wr": best_eval_bc_wr,
                         "learner_elo": pool.learner_elo,
                     },
                 )
+            if cfg.eval_vs_init and ref_model is not None:
+                bc_res = evaluate_vs_model(
+                    model=model,
+                    opponent_model=ref_model,
+                    map_dir=cfg.map_dir,
+                    mode=cfg.mode,
+                    games=cfg.eval_games,
+                    device=str(dev),
+                    max_waves=cfg.max_waves,
+                    use_amp=cfg.use_amp,
+                    num_threads=cfg.num_threads,
+                )
+                eval_bc_wr = float(bc_res["win_rate"])
+                if ckpt_dir is not None and eval_bc_wr >= best_eval_bc_wr:
+                    best_eval_bc_wr = eval_bc_wr
+                    save_checkpoint(
+                        ckpt_dir / "best_vs_init.pt",
+                        model,
+                        extra={
+                            "mode": cfg.mode,
+                            "update": upd,
+                            "total_env_steps": total_env_steps,
+                            "best_eval_wr": best_eval_wr,
+                            "best_eval_bc_wr": best_eval_bc_wr,
+                            "learner_elo": pool.learner_elo,
+                        },
+                    )
+                model.train()
 
         if ckpt_dir is not None and cfg.snapshot_every > 0 and (
             upd % cfg.snapshot_every == 0 or upd == cfg.total_updates
@@ -550,6 +628,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     "update": upd,
                     "total_env_steps": total_env_steps,
                     "best_eval_wr": best_eval_wr,
+                    "best_eval_bc_wr": best_eval_bc_wr,
                     "learner_elo": pool.learner_elo,
                     "optimizer_state": opt.state_dict(),
                 },
@@ -566,11 +645,16 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "pg_loss": pg_sum / max(1, n_mb),
             "vf_loss": vf_sum / max(1, n_mb),
             "entropy": ent_sum / max(1, n_mb),
-            "bc_kl": kl_sum / max(1, n_mb),
+            "bc_kl": kl_sum / max(1, n_kl),
+            "cur_bc_kl": float(cur_bc_kl),
+            "cur_ent_coef": float(cur_ent_coef),
+            "cur_temp": float(cur_temp),
             "lr": cur_lr,
             "learner_elo": float(pool.learner_elo),
             "eval_wr": eval_wr,
+            "eval_bc_wr": eval_bc_wr,
             "best_eval_wr": float(best_eval_wr),
+            "best_eval_bc_wr": float(best_eval_bc_wr),
             "steps_per_sec": float((cfg.rollout_steps * n_envs) / upd_elapsed),
             "elapsed_total_secs": float(time.perf_counter() - run_start_t),
             "action_dist": act_dist,
@@ -582,10 +666,12 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
 
         if (cfg.log_every > 0 and upd % cfg.log_every == 0) or eval_wr is not None or upd == cfg.total_updates:
             eval_s = f" eval_wr={eval_wr:.3f}" if eval_wr is not None else ""
+            eval_bc_s = f" eval_bc={eval_bc_wr:.3f}" if eval_bc_wr is not None else ""
             print(
                 f"[ppo {cfg.mode}] upd={upd}/{cfg.total_updates} steps={total_env_steps} "
                 f"wave={rec['mean_wave']:.2f} vf={rec['vf_loss']:.4f} ent={rec['entropy']:.3f} "
-                f"elo={rec['learner_elo']:.1f} sps={rec['steps_per_sec']:.0f}{eval_s}",
+                f"kl={rec['bc_kl']:.3f} elo={rec['learner_elo']:.1f} "
+                f"sps={rec['steps_per_sec']:.0f}{eval_s}{eval_bc_s}",
                 flush=True,
             )
 
@@ -616,6 +702,7 @@ def evaluate_vs_heuristic(
     base_seed: int = 5000,
     deterministic: bool = True,
     use_amp: bool = False,
+    num_threads: int | None = None,
 ) -> dict[str, Any]:
     """Evaluates `model` against Rust `HeuristicBot` equally from West and East sides."""
     dev = _select_device(device)
@@ -634,6 +721,7 @@ def evaluate_vs_heuristic(
         base_seed=base_seed,
         max_waves=max_waves,
         auto_reset=False,
+        num_threads=num_threads,
     )
     state = vec.reset_all()
     done_flags = np.zeros(games, dtype=bool)
@@ -667,6 +755,114 @@ def evaluate_vs_heuristic(
                 at_np[i] = h_at[i]
                 a0_np[i] = h_a0[i]
                 a1_np[i] = h_a1[i]
+
+        state = vec.step_all(at_np, a0_np, a1_np)
+        newly_done = state["dones"] & (~done_flags)
+        if newly_done.any():
+            winners = np.where(newly_done, state["winners"], winners)
+            done_flags |= newly_done
+        guard += 1
+
+    policy_wins = 0
+    policy_losses = 0
+    draws = 0
+    for i in range(games):
+        w = int(winners[i])
+        if w == 0:
+            draws += 1
+        elif (w == 1 and policy_west[i]) or (w == -1 and not policy_west[i]):
+            policy_wins += 1
+        else:
+            policy_losses += 1
+
+    return {
+        "games": games,
+        "mode": mode,
+        "wins": policy_wins,
+        "losses": policy_losses,
+        "draws": draws,
+        "win_rate": policy_wins / max(1, games),
+    }
+
+
+@torch.no_grad()
+def evaluate_vs_model(
+    model: Ltd2ActorCritic,
+    opponent_model: Ltd2ActorCritic,
+    map_dir: str,
+    mode: str = "1v1",
+    games: int = 16,
+    device: str = "auto",
+    max_waves: int = 21,
+    base_seed: int = 6000,
+    deterministic: bool = True,
+    use_amp: bool = False,
+    num_threads: int | None = None,
+) -> dict[str, Any]:
+    """Evaluates `model` against `opponent_model` equally from West and East sides."""
+    dev = _select_device(device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    model = model.to(dev).eval()
+    opponent_model = opponent_model.to(dev).eval()
+    vec = ltd2_env_rs.PyVecEnv(
+        map_dir,
+        mode=mode,
+        num_envs=games,
+        base_seed=base_seed,
+        max_waves=max_waves,
+        auto_reset=False,
+        num_threads=num_threads,
+    )
+    state = vec.reset_all()
+    done_flags = np.zeros(games, dtype=bool)
+    winners = np.zeros(games, dtype=np.int8)
+    policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
+
+    guard = 0
+    while not bool(done_flags.all()) and guard < 15_000:
+        slots = state["current_slots"]
+        is_west = slots <= 4
+        pol_turn = (~done_flags) & (is_west == policy_west)
+        opp_turn = (~done_flags) & (is_west != policy_west)
+
+        at_np = np.zeros(games, dtype=np.uint8)
+        a0_np = np.zeros(games, dtype=np.int32)
+        a1_np = np.zeros(games, dtype=np.int32)
+
+        obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
+        masks_t = masks_np_to_torch(state, dev)
+
+        if pol_turn.any():
+            idx_p = torch.as_tensor(np.flatnonzero(pol_turn), device=dev, dtype=torch.long)
+            sub_masks = {k: v[idx_p] for k, v in masks_t.items()}
+            with torch.inference_mode(), amp_ctx:
+                at_p, a0_p, a1_p, _, _, _ = model.act(
+                    obs_t[idx_p], sub_masks, deterministic=deterministic, need_entropy=False
+                )
+            act_cpu = torch.stack([at_p, a0_p, a1_p], dim=-1).cpu().numpy()
+            pos_p = np.flatnonzero(pol_turn)
+            at_np[pos_p] = act_cpu[:, 0].astype(np.uint8)
+            a0_np[pos_p] = act_cpu[:, 1].astype(np.int32)
+            a1_np[pos_p] = act_cpu[:, 2].astype(np.int32)
+
+        if opp_turn.any():
+            idx_o = torch.as_tensor(np.flatnonzero(opp_turn), device=dev, dtype=torch.long)
+            sub_masks = {k: v[idx_o] for k, v in masks_t.items()}
+            with torch.inference_mode(), amp_ctx:
+                at_o, a0_o, a1_o, _, _, _ = opponent_model.act(
+                    obs_t[idx_o], sub_masks, deterministic=deterministic, need_entropy=False
+                )
+            act_cpu = torch.stack([at_o, a0_o, a1_o], dim=-1).cpu().numpy()
+            pos_o = np.flatnonzero(opp_turn)
+            at_np[pos_o] = act_cpu[:, 0].astype(np.uint8)
+            a0_np[pos_o] = act_cpu[:, 1].astype(np.int32)
+            a1_np[pos_o] = act_cpu[:, 2].astype(np.int32)
 
         state = vec.step_all(at_np, a0_np, a1_np)
         newly_done = state["dones"] & (~done_flags)
