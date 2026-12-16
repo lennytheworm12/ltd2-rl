@@ -1,4 +1,4 @@
-"""Run self-play masked factored PPO training in 1v1 or 2v2 mode."""
+"""Run resumable self-play + PFSP league masked factored PPO training in 1v1 or 2v2 mode."""
 
 from __future__ import annotations
 
@@ -14,12 +14,28 @@ def main() -> None:
     p.add_argument("--mode", choices=["1v1", "2v2"], default="1v1")
     p.add_argument("--num-envs", type=int, default=8)
     p.add_argument("--rollout-steps", type=int, default=512)
-    p.add_argument("--updates", type=int, default=10)
+    p.add_argument("--updates", type=int, default=100)
     p.add_argument("--max-waves", type=int, default=21)
     p.add_argument("--hidden-dim", type=int, default=256)
+    p.add_argument("--num-blocks", type=int, default=2)
+    p.add_argument("--spatial", dest="use_spatial", action="store_true", default=True)
+    p.add_argument("--no-spatial", dest="use_spatial", action="store_false")
+    p.add_argument("--spatial-channels", type=int, default=48)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr-end", type=float, default=None)
+    p.add_argument("--self-play-prob", type=float, default=0.50)
+    p.add_argument("--league-prob", type=float, default=0.30)
+    p.add_argument("--heuristic-prob", type=float, default=0.20)
     p.add_argument("--init", default=None, help="Optional initial BC/PPO checkpoint (.pt)")
     p.add_argument("--bc-kl", type=float, default=0.0, help="Optional KL penalty toward --init")
-    p.add_argument("--out", required=True, help="Output PPO checkpoint (.pt)")
+    p.add_argument("--out", default=None, help="Optional final PPO checkpoint (.pt)")
+    p.add_argument("--run-dir", default=None, help="Directory for metrics.jsonl, league.json, best/latest checkpoints")
+    p.add_argument("--resume", action="store_true", help="Resume from <run-dir>/checkpoints/latest.pt")
+    p.add_argument("--eval-every", type=int, default=25)
+    p.add_argument("--eval-games", type=int, default=16)
+    p.add_argument("--snapshot-every", type=int, default=25)
+    p.add_argument("--max-snapshots", type=int, default=12)
+    p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--device", default="auto")
     args = p.parse_args()
 
@@ -31,13 +47,28 @@ def main() -> None:
         total_updates=args.updates,
         max_waves=args.max_waves,
         hidden_dim=args.hidden_dim,
+        num_blocks=args.num_blocks,
+        use_spatial=args.use_spatial,
+        spatial_channels=args.spatial_channels,
+        lr=args.lr,
+        lr_end=args.lr_end,
+        self_play_prob=args.self_play_prob,
+        league_prob=args.league_prob,
+        heuristic_prob=args.heuristic_prob,
         bc_kl_coef=args.bc_kl,
         init_ckpt=args.init,
         out_ckpt=args.out,
+        run_dir=args.run_dir,
+        resume=args.resume,
+        eval_every=args.eval_every,
+        eval_games=args.eval_games,
+        snapshot_every=args.snapshot_every,
+        max_snapshots=args.max_snapshots,
+        log_every=args.log_every,
         device=args.device,
     )
     _model, hist = train_ppo(cfg)
-    print(json.dumps(hist, indent=2))
+    print(json.dumps({"updates_recorded": len(hist), "last": hist[-1] if hist else None}, indent=2))
 
 
 if __name__ == "__main__":

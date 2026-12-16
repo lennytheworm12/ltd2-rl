@@ -25,14 +25,19 @@ Public Reinforcement Learning & Behavior Cloning framework for Legion TD 2 (`1v1
    ```bash
    python scripts/build_bc_dataset.py --games data/high_elo_games.jsonl --map path/to/map_dir --out data/bc_high_elo.npz
    ```
-3. **Pretrain Policy via Behavior Cloning**:
+3. **Pretrain Policy via Behavior Cloning (Spatial + Residual-MLP)**:
    ```bash
-   python scripts/train_bc.py --dataset data/bc_high_elo.npz --map path/to/map_dir --out runs/bc.pt
+   python scripts/train_bc.py --dataset data/bc_high_elo.npz --map path/to/map_dir --epochs 15 --hidden-dim 384 --out runs/bc_spatial.pt
    ```
-4. **1v1 Self-Play PPO (Warm-Started from BC) → 2v2 Transfer**:
+4. **Long-Run Resumable 1v1 Self-Play + PFSP League PPO → 2v2 Transfer**:
    ```bash
-   python scripts/train_ppo.py --mode 1v1 --map path/to/map_dir --init runs/bc.pt --out runs/ppo_1v1.pt
-   python scripts/train_ppo.py --mode 2v2 --map path/to/map_dir --init runs/ppo_1v1.pt --out runs/ppo_2v2.pt
+   python scripts/train_ppo.py --mode 1v1 --map path/to/map_dir --init runs/bc_spatial.pt --bc-kl 0.015 --run-dir runs/ppo_1v1 --updates 500 --eval-every 25 --snapshot-every 25
+   # Resume later if interrupted:
+   python scripts/train_ppo.py --mode 1v1 --map path/to/map_dir --run-dir runs/ppo_1v1 --resume --updates 1000
+   # Inspect live Elo, eval win rate, and action distribution:
+   python scripts/inspect_run.py --run-dir runs/ppo_1v1
+   # Transfer 1v1 best weights into 2v2 PFSP league training:
+   python scripts/train_ppo.py --mode 2v2 --map path/to/map_dir --init runs/ppo_1v1/checkpoints/best.pt --run-dir runs/ppo_2v2 --updates 1000
    ```
 5. **Evaluate vs Rust HeuristicBot**:
    ```bash

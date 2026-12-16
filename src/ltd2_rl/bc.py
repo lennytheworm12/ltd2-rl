@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -520,6 +521,9 @@ def train_bc(
     batch_size: int = 256,
     lr: float = 3e-4,
     hidden_dim: int = 256,
+    num_blocks: int = 2,
+    use_spatial: bool = True,
+    spatial_channels: int = 48,
     value_coef: float = 0.5,
     device: str = "auto",
     seed: int = 42,
@@ -534,15 +538,22 @@ def train_bc(
     arg1_t = torch.from_numpy(data["arg1"]).long()
     val_t = torch.from_numpy(data["value_target"]).float()
 
-    cfg = PolicyConfig.from_bridge(bridge, hidden_dim=hidden_dim)
+    cfg = PolicyConfig.from_bridge(
+        bridge,
+        hidden_dim=hidden_dim,
+        num_blocks=num_blocks,
+        use_spatial=use_spatial,
+        spatial_channels=spatial_channels,
+    )
     model = Ltd2ActorCritic(cfg).to(dev)
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
 
     n = obs_t.shape[0]
     epoch_losses: list[float] = []
     last_acc = 0.0
+    t0 = time.perf_counter()
 
-    for _ep in range(epochs):
+    for ep in range(1, epochs + 1):
         perm = torch.randperm(n)
         loss_sum = 0.0
         acc_sum = 0.0
@@ -565,8 +576,15 @@ def train_bc(
             loss_sum += stats["loss"]
             acc_sum += stats["type_acc"]
             batches += 1
-        epoch_losses.append(loss_sum / max(1, batches))
-        last_acc = acc_sum / max(1, batches)
+        ep_loss = loss_sum / max(1, batches)
+        ep_acc = acc_sum / max(1, batches)
+        epoch_losses.append(ep_loss)
+        last_acc = ep_acc
+        print(
+            f"[bc] epoch={ep}/{epochs} loss={ep_loss:.4f} type_acc={ep_acc:.4f} "
+            f"elapsed={time.perf_counter() - t0:.1f}s",
+            flush=True,
+        )
 
     save_checkpoint(
         out_ckpt,
