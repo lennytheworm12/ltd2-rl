@@ -154,6 +154,7 @@ def _sample_env_opponent(
     p_heur: float,
     env_idx: int,
     upd: int,
+    active_snaps: list[Any] | None = None,
 ) -> tuple[str, int, str]:
     """Selects `(match_kind, opp_side, opp_name)` for an env (`opp_side`: +1 East, -1 West)."""
     total = p_self + p_league + p_heur
@@ -164,7 +165,11 @@ def _sample_env_opponent(
     if r < p_self:
         return "self_play", 0, "self_play"
     if r < p_self + p_league:
-        snap = pool.sample_league_opponent(rng)
+        snap = (
+            active_snaps[int(rng.integers(len(active_snaps)))]
+            if active_snaps
+            else pool.sample_league_opponent(rng)
+        )
         if snap is not None:
             return "league", opp_side, snap.name
         return "self_play", 0, "self_play"
@@ -273,8 +278,11 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         "reroll_modes",
     )
 
+    active_snaps = pool.sample_active_opponents(rng, k=3)
     env_match = [
-        _sample_env_opponent(rng, pool, p_self, p_league, p_heur, i, start_update + 1)
+        _sample_env_opponent(
+            rng, pool, p_self, p_league, p_heur, i, start_update + 1, active_snaps=active_snaps
+        )
         for i in range(n_envs)
     ]
 
@@ -288,6 +296,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
 
     for upd in range(start_update + 1, cfg.total_updates + 1):
         upd_t0 = time.perf_counter()
+        active_snaps = pool.sample_active_opponents(rng, k=3)
         upd_frac = min(1.0, (upd - 1) / max(1, cfg.total_updates - 1)) if cfg.total_updates > 1 else 0.0
         if cfg.lr_end is not None and cfg.total_updates > 1:
             cur_lr = cfg.lr + (cfg.lr_end - cfg.lr) * upd_frac
@@ -437,7 +446,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         _compute_gae_segment(tr, 0.0, True, cfg.gamma, cfg.gae_lambda)
                         finished_samples.extend(tr)
                     env_match[i] = _sample_env_opponent(
-                        rng, pool, p_self, p_league, p_heur, i, upd
+                        rng, pool, p_self, p_league, p_heur, i, upd, active_snaps=active_snaps
                     )
 
             state = next_state

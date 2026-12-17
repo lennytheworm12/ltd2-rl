@@ -142,3 +142,24 @@ def test_resumable_ppo_run_dir_snapshots_and_league(tmp_path: Path) -> None:
     last = json.loads(lines[-1])
     assert last["update"] == 4
     assert "action_dist" in last
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_opponent_pool_caches_all_snapshots_and_samples_active_subset(tmp_path: Path) -> None:
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    pol_cfg = PolicyConfig.from_bridge(bridge, hidden_dim=32, num_blocks=1, use_spatial=False)
+    pool = OpponentPool(max_snapshots=6)
+    names = [f"snap_{i}" for i in range(6)]
+    for name in names:
+        ckpt = tmp_path / f"{name}.pt"
+        save_checkpoint(ckpt, Ltd2ActorCritic(pol_cfg))
+        pool.add_snapshot(name, ckpt)
+
+    first_objs = [pool.get_model(name, torch.device("cpu")) for name in names]
+    second_objs = [pool.get_model(name, torch.device("cpu")) for name in names]
+    assert all(m1 is m2 for m1, m2 in zip(first_objs, second_objs))
+
+    rng = np.random.default_rng(123)
+    active = pool.sample_active_opponents(rng, k=3)
+    assert len(active) == 3
+    assert len({e.name for e in active}) == 3

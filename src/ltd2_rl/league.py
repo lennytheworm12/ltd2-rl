@@ -34,9 +34,10 @@ class OpponentEntry:
 class OpponentPool:
     """Maintains frozen past snapshots, PFSP sampling weights, and anchored Elo ratings."""
 
-    def __init__(self, max_snapshots: int = 12, max_cached: int = 3) -> None:
+    def __init__(self, max_snapshots: int = 12, max_cached: int | None = None) -> None:
         self.max_snapshots = max_snapshots
-        self.max_cached = max_cached
+        # Keep the full active snapshot pool hot in memory so rollouts never reload checkpoints per step.
+        self.max_cached = max(16, max_snapshots) if max_cached is None else max(1, max_cached)
         self.learner_elo: float = 1000.0
         self.entries: dict[str, OpponentEntry] = {
             HEURISTIC_OPPONENT: OpponentEntry(name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0)
@@ -81,6 +82,18 @@ class OpponentPool:
         probs = weights / weights.sum()
         idx = int(rng.choice(len(snaps), p=probs))
         return snaps[idx]
+
+    def sample_active_opponents(self, rng: np.random.Generator, k: int = 3) -> list[OpponentEntry]:
+        """Samples up to `k` distinct PFSP snapshots for the current rollout update."""
+        snaps = self.snapshots()
+        if not snaps or k <= 0:
+            return []
+        if len(snaps) <= k:
+            return list(snaps)
+        weights = np.array([(1.0 - e.learner_win_rate()) ** 2 + 0.15 for e in snaps], dtype=np.float64)
+        probs = weights / weights.sum()
+        idxs = rng.choice(len(snaps), size=k, replace=False, p=probs)
+        return [snaps[int(i)] for i in idxs]
 
     def get_model(self, opp_name: str, device: torch.device) -> Ltd2ActorCritic:
         if opp_name in self._model_cache:
