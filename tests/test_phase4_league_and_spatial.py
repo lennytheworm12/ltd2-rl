@@ -9,7 +9,7 @@ import ltd2_env_rs
 from ltd2_rl.action_codec import validate_actions_against_masks
 from ltd2_rl.league import HEURISTIC_OPPONENT, OpponentPool
 from ltd2_rl.model import Ltd2ActorCritic, PolicyConfig, load_checkpoint, masks_np_to_torch, save_checkpoint
-from ltd2_rl.ppo import PPOConfig, train_ppo
+from ltd2_rl.ppo import PPOConfig, _bootstrap_value_for_slot, train_ppo
 
 MAP_DIR = Path(__file__).resolve().parents[2] / "ltd2-rl-sim" / "extracted" / "legiontd2_2v2"
 HAS_MAP = MAP_DIR.exists()
@@ -163,3 +163,56 @@ def test_opponent_pool_caches_all_snapshots_and_samples_active_subset(tmp_path: 
     active = pool.sample_active_opponents(rng, k=3)
     assert len(active) == 3
     assert len({e.name for e in active}) == 3
+
+
+def test_bootstrap_value_sign_matches_team_perspective() -> None:
+    v = 0.42
+    for cur_s, tgt_s, expected in [
+        (1, 1, v),
+        (1, 2, v),
+        (5, 6, v),
+        (1, 5, -v),
+        (2, 6, -v),
+        (5, 1, -v),
+        (6, 2, -v),
+    ]:
+        assert _bootstrap_value_for_slot(v, cur_s, tgt_s) == pytest.approx(expected)
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_league_pruning_protects_inflight_and_never_keyerrors(tmp_path: Path) -> None:
+    pool = OpponentPool(max_snapshots=2)
+    pool.add_snapshot("s1", tmp_path / "s1.pt")
+    pool.add_snapshot("s2", tmp_path / "s2.pt")
+    pool.record_match("s1", 1.0)
+    # s1 has higher learner win rate so it would be pruned first unless protected.
+    pool.add_snapshot("s3", tmp_path / "s3.pt", protected={"s1"})
+    assert "s1" in pool.entries
+    assert "s3" in pool.entries
+    assert "s2" not in pool.entries
+
+    run_dir = tmp_path / "pruning_ppo"
+    cfg = PPOConfig(
+        map_dir=str(MAP_DIR),
+        mode="1v1",
+        num_envs=6,
+        rollout_steps=32,
+        total_updates=4,
+        minibatch_size=64,
+        ppo_epochs=1,
+        max_waves=6,
+        hidden_dim=64,
+        num_blocks=1,
+        use_spatial=False,
+        self_play_prob=0.2,
+        league_prob=0.6,
+        heuristic_prob=0.2,
+        run_dir=str(run_dir),
+        snapshot_every=1,
+        max_snapshots=2,
+        eval_every=0,
+        log_every=0,
+        num_threads=2,
+    )
+    _, hist = train_ppo(cfg)
+    assert len(hist) == 4

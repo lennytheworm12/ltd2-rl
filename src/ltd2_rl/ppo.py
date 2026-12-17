@@ -81,6 +81,11 @@ def _select_device(device: str) -> torch.device:
     return torch.device(device)
 
 
+def _bootstrap_value_for_slot(cur_val: float, cur_slot: int, target_slot: int) -> float:
+    """Flips zero-sum `V(s)` sign when `target_slot` is on the opposing team from `cur_slot`."""
+    return cur_val if (target_slot <= 4) == (cur_slot <= 4) else -cur_val
+
+
 def _compute_gae_segment(
     steps: list[dict[str, Any]],
     last_value: float,
@@ -232,6 +237,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         pool = OpponentPool.load(league_path, max_snapshots=cfg.max_snapshots)
     else:
         pool = OpponentPool(max_snapshots=cfg.max_snapshots)
+        if cfg.init_ckpt:
+            pool.add_snapshot("init_anchor", cfg.init_ckpt)
 
     ref_model: Ltd2ActorCritic | None = None
     if cfg.init_ckpt and (cfg.bc_kl_coef > 0.0 or cfg.eval_vs_init):
@@ -458,15 +465,22 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 .cpu()
                 .numpy()
             )
+        cur_slots = state["current_slots"]
         for i in range(n_envs):
+            c_val = float(cur_vals[i])
+            c_slot = int(cur_slots[i])
             for slot, rec in pending[i].items():
                 tr = active_traces.pop((i, slot), [])
                 tr.append(rec)
-                _compute_gae_segment(tr, float(cur_vals[i]), False, cfg.gamma, cfg.gae_lambda)
+                boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(slot))
+                _compute_gae_segment(tr, boot_val, False, cfg.gamma, cfg.gae_lambda)
                 finished_samples.extend(tr)
-        for (_ei, _sl), tr in active_traces.items():
+        for (ei, sl), tr in active_traces.items():
             if tr:
-                _compute_gae_segment(tr, 0.0, False, cfg.gamma, cfg.gae_lambda)
+                boot_val = _bootstrap_value_for_slot(
+                    float(cur_vals[ei]), int(cur_slots[ei]), int(sl)
+                )
+                _compute_gae_segment(tr, boot_val, False, cfg.gamma, cfg.gae_lambda)
                 finished_samples.extend(tr)
 
         batch_np = _stack_batch(finished_samples, rollout_states, mask_keys)
@@ -628,7 +642,14 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 model,
                 extra={"mode": cfg.mode, "update": upd, "learner_elo": pool.learner_elo},
             )
-            pool.add_snapshot(snap_name, snap_path)
+            inflight = {m[2] for m in env_match if m[0] == "league"}
+            pool.add_snapshot(snap_name, snap_path, protected=inflight)
+            for i in range(n_envs):
+                mkind, _oside, oname = env_match[i]
+                if mkind == "league" and oname not in pool.entries:
+                    env_match[i] = _sample_env_opponent(
+                        rng, pool, p_self, p_league, p_heur, i, upd, active_snaps=active_snaps
+                    )
             save_checkpoint(
                 latest_path,
                 model,

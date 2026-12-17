@@ -48,7 +48,12 @@ class OpponentPool:
     def snapshots(self) -> list[OpponentEntry]:
         return [self.entries[k] for k in self._snapshot_order if k in self.entries]
 
-    def add_snapshot(self, name: str, ckpt_path: str | Path) -> None:
+    def add_snapshot(
+        self,
+        name: str,
+        ckpt_path: str | Path,
+        protected: set[str] | None = None,
+    ) -> None:
         path_str = str(ckpt_path)
         if name in self.entries:
             self.entries[name].ckpt_path = path_str
@@ -57,9 +62,16 @@ class OpponentPool:
             return
 
         if len(self._snapshot_order) >= self.max_snapshots and self.max_snapshots > 0:
-            # Prune the easiest (highest learner win rate) oldest snapshot.
+            candidates = (
+                [k for k in self._snapshot_order if k not in protected]
+                if protected
+                else list(self._snapshot_order)
+            )
+            if not candidates:
+                candidates = list(self._snapshot_order)
+            # Prune the easiest (highest learner win rate) oldest non-protected snapshot.
             victim = max(
-                self._snapshot_order,
+                candidates,
                 key=lambda k: (self.entries[k].learner_win_rate(), -self._snapshot_order.index(k)),
             )
             self._snapshot_order.remove(victim)
