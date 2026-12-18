@@ -14,6 +14,8 @@ import torch
 from ltd2_rl.model import Ltd2ActorCritic, load_checkpoint
 
 HEURISTIC_OPPONENT = "heuristic"
+PLATINUM_OPPONENT = "platinum"
+FIXED_OPPONENTS = (HEURISTIC_OPPONENT, PLATINUM_OPPONENT)
 
 
 @dataclass
@@ -40,7 +42,8 @@ class OpponentPool:
         self.max_cached = max(16, max_snapshots) if max_cached is None else max(1, max_cached)
         self.learner_elo: float = 1000.0
         self.entries: dict[str, OpponentEntry] = {
-            HEURISTIC_OPPONENT: OpponentEntry(name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0)
+            HEURISTIC_OPPONENT: OpponentEntry(name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0),
+            PLATINUM_OPPONENT: OpponentEntry(name=PLATINUM_OPPONENT, ckpt_path=None, elo=1400.0),
         }
         self._snapshot_order: list[str] = []
         self._model_cache: OrderedDict[str, Ltd2ActorCritic] = OrderedDict()
@@ -163,7 +166,7 @@ class OpponentPool:
         pool = cls(max_snapshots=int(data.get("max_snapshots", max_snapshots)))
         pool.learner_elo = float(data.get("learner_elo", 1000.0))
         pool._snapshot_order = [
-            k for k in data.get("snapshot_order", []) if k != HEURISTIC_OPPONENT
+            k for k in data.get("snapshot_order", []) if k not in FIXED_OPPONENTS
         ]
         entries: dict[str, OpponentEntry] = {}
         for k, raw in data.get("entries", {}).items():
@@ -171,6 +174,10 @@ class OpponentPool:
         if HEURISTIC_OPPONENT not in entries:
             entries[HEURISTIC_OPPONENT] = OpponentEntry(
                 name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0
+            )
+        if PLATINUM_OPPONENT not in entries:
+            entries[PLATINUM_OPPONENT] = OpponentEntry(
+                name=PLATINUM_OPPONENT, ckpt_path=None, elo=1400.0
             )
         pool.entries = entries
         return pool

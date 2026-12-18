@@ -30,6 +30,7 @@ def main() -> None:
     p.add_argument("--self-play-prob", type=float, default=0.50)
     p.add_argument("--league-prob", type=float, default=0.30)
     p.add_argument("--heuristic-prob", type=float, default=0.20)
+    p.add_argument("--platinum-prob", type=float, default=0.0)
     p.add_argument("--init", default=None, help="Optional initial BC/PPO checkpoint (.pt)")
     p.add_argument("--bc-kl", type=float, default=0.0, help="Initial KL penalty toward --init")
     p.add_argument("--bc-kl-end", type=float, default=0.0, help="Target KL penalty after decay")
@@ -50,6 +51,12 @@ def main() -> None:
     p.add_argument(
         "--no-eval-vs-init",
         dest="eval_vs_init",
+        action="store_false",
+        default=True,
+    )
+    p.add_argument(
+        "--no-eval-vs-platinum",
+        dest="eval_vs_platinum",
         action="store_false",
         default=True,
     )
@@ -86,6 +93,7 @@ def main() -> None:
         self_play_prob=args.self_play_prob,
         league_prob=args.league_prob,
         heuristic_prob=args.heuristic_prob,
+        platinum_prob=args.platinum_prob,
         bc_kl_coef=args.bc_kl,
         bc_kl_end=args.bc_kl_end,
         bc_kl_decay_updates=args.bc_kl_decay_updates,
@@ -93,6 +101,7 @@ def main() -> None:
         temp_end=args.temp_end,
         peer_only_value_loss=args.peer_only_value_loss,
         eval_vs_init=args.eval_vs_init,
+        eval_vs_platinum=args.eval_vs_platinum,
         init_ckpt=args.init,
         out_ckpt=args.out,
         run_dir=args.run_dir,

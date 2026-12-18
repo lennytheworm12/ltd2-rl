@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from ltd2_rl.action_codec import ActionType
-from ltd2_rl.league import HEURISTIC_OPPONENT, OpponentPool
+from ltd2_rl.league import HEURISTIC_OPPONENT, PLATINUM_OPPONENT, OpponentPool
 from ltd2_rl.model import (
     Ltd2ActorCritic,
     PolicyConfig,
@@ -47,12 +47,14 @@ class PPOConfig:
     temp_end: float = 1.0
     peer_only_value_loss: bool = True
     eval_vs_init: bool = True
+    eval_vs_platinum: bool = True
     lr: float = 3e-4
     lr_end: float | None = None
     max_grad_norm: float = 0.5
     self_play_prob: float = 0.50
     league_prob: float = 0.30
     heuristic_prob: float = 0.20
+    platinum_prob: float = 0.0
     heuristic_opponent_prob: float | None = None
     max_waves: int = 21
     king_hp_shaping_weight: float = 0.0
@@ -160,9 +162,10 @@ def _sample_env_opponent(
     env_idx: int,
     upd: int,
     active_snaps: list[Any] | None = None,
+    p_plat: float = 0.0,
 ) -> tuple[str, int, str]:
     """Selects `(match_kind, opp_side, opp_name)` for an env (`opp_side`: +1 East, -1 West)."""
-    total = p_self + p_league + p_heur
+    total = p_self + p_league + p_heur + p_plat
     if total <= 0.0:
         return "self_play", 0, "self_play"
     r = rng.random() * total
@@ -178,7 +181,9 @@ def _sample_env_opponent(
         if snap is not None:
             return "league", opp_side, snap.name
         return "self_play", 0, "self_play"
-    return "heuristic", opp_side, HEURISTIC_OPPONENT
+    if r < p_self + p_league + p_heur:
+        return "heuristic", opp_side, HEURISTIC_OPPONENT
+    return "platinum", opp_side, PLATINUM_OPPONENT
 
 
 def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
@@ -208,6 +213,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     total_env_steps = 0
     best_eval_wr = -1.0
     best_eval_bc_wr = -1.0
+    best_eval_plat_wr = -1.0
     resumed_opt_state: dict[str, Any] | None = None
 
     if cfg.resume and latest_path is not None and latest_path.exists():
@@ -216,6 +222,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         total_env_steps = int(extra.get("total_env_steps", 0))
         best_eval_wr = float(extra.get("best_eval_wr", -1.0))
         best_eval_bc_wr = float(extra.get("best_eval_bc_wr", -1.0))
+        best_eval_plat_wr = float(extra.get("best_eval_plat_wr", -1.0))
         resumed_opt_state = extra.get("optimizer_state")
     elif cfg.init_ckpt:
         model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
@@ -251,10 +258,12 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         p_heur = float(cfg.heuristic_opponent_prob)
         p_self = max(0.0, 1.0 - p_heur)
         p_league = 0.0
+        p_plat = 0.0
     else:
         p_self = cfg.self_play_prob
         p_league = cfg.league_prob
         p_heur = cfg.heuristic_prob
+        p_plat = cfg.platinum_prob
 
     vec = ltd2_env_rs.PyVecEnv(
         cfg.map_dir,
@@ -288,7 +297,15 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     active_snaps = pool.sample_active_opponents(rng, k=3)
     env_match = [
         _sample_env_opponent(
-            rng, pool, p_self, p_league, p_heur, i, start_update + 1, active_snaps=active_snaps
+            rng,
+            pool,
+            p_self,
+            p_league,
+            p_heur,
+            i,
+            start_update + 1,
+            active_snaps=active_snaps,
+            p_plat=p_plat,
         )
         for i in range(n_envs)
     ]
@@ -358,6 +375,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             val_np = meta_cpu[:, 1]
 
             use_heur = np.zeros(n_envs, dtype=bool)
+            use_plat = np.zeros(n_envs, dtype=bool)
             league_indices: dict[str, list[int]] = {}
             is_opp_turn = np.zeros(n_envs, dtype=bool)
 
@@ -370,6 +388,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     is_opp_turn[i] = True
                     if mkind == "heuristic":
                         use_heur[i] = True
+                    elif mkind == "platinum":
+                        use_plat[i] = True
                     else:
                         league_indices.setdefault(opp_name, []).append(i)
 
@@ -380,6 +400,14 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         at_np[i] = h_at[i]
                         a0_np[i] = h_a0[i]
                         a1_np[i] = h_a1[i]
+
+            if use_plat.any():
+                p_at, p_a0, p_a1 = vec.platinum_actions()
+                for i in range(n_envs):
+                    if use_plat[i]:
+                        at_np[i] = p_at[i]
+                        a0_np[i] = p_a0[i]
+                        a1_np[i] = p_a1[i]
 
             if league_indices:
                 with torch.inference_mode(), amp_ctx:
@@ -414,7 +442,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     "log_prob": float(lp_np[i]),
                     "value": float(val_np[i]),
                     "reward": 0.0,
-                    "is_peer": env_match[i][0] != "heuristic",
+                    "is_peer": env_match[i][0] in ("self_play", "league"),
                 }
 
             next_state = vec.step_all(at_np, a0_np, a1_np)
@@ -431,7 +459,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     ep_finished += 1
                     ep_waves_sum += int(term_waves[i])
                     mkind, opp_side, opp_name = env_match[i]
-                    if mkind in ("heuristic", "league"):
+                    if mkind in ("heuristic", "platinum", "league"):
                         w = int(winners[i])
                         learner_west = opp_side == 1
                         if w == 0:
@@ -453,7 +481,15 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         _compute_gae_segment(tr, 0.0, True, cfg.gamma, cfg.gae_lambda)
                         finished_samples.extend(tr)
                     env_match[i] = _sample_env_opponent(
-                        rng, pool, p_self, p_league, p_heur, i, upd, active_snaps=active_snaps
+                        rng,
+                        pool,
+                        p_self,
+                        p_league,
+                        p_heur,
+                        i,
+                        upd,
+                        active_snaps=active_snaps,
+                        p_plat=p_plat,
                     )
 
             state = next_state
@@ -576,6 +612,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
 
         eval_wr: float | None = None
         eval_bc_wr: float | None = None
+        eval_plat_wr: float | None = None
         if cfg.eval_every > 0 and (upd % cfg.eval_every == 0 or upd == cfg.total_updates):
             ev_res = evaluate_vs_heuristic(
                 model=model,
@@ -600,9 +637,38 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         "total_env_steps": total_env_steps,
                         "best_eval_wr": best_eval_wr,
                         "best_eval_bc_wr": best_eval_bc_wr,
+                        "best_eval_plat_wr": best_eval_plat_wr,
                         "learner_elo": pool.learner_elo,
                     },
                 )
+            if cfg.eval_vs_platinum:
+                pl_res = evaluate_vs_platinum(
+                    model=model,
+                    map_dir=cfg.map_dir,
+                    mode=cfg.mode,
+                    games=cfg.eval_games,
+                    device=str(dev),
+                    max_waves=cfg.max_waves,
+                    use_amp=cfg.use_amp,
+                    num_threads=cfg.num_threads,
+                )
+                eval_plat_wr = float(pl_res["win_rate"])
+                pool.record_match(PLATINUM_OPPONENT, eval_plat_wr, k_factor=24.0)
+                if ckpt_dir is not None and eval_plat_wr >= best_eval_plat_wr:
+                    best_eval_plat_wr = eval_plat_wr
+                    save_checkpoint(
+                        ckpt_dir / "best_vs_platinum.pt",
+                        model,
+                        extra={
+                            "mode": cfg.mode,
+                            "update": upd,
+                            "total_env_steps": total_env_steps,
+                            "best_eval_wr": best_eval_wr,
+                            "best_eval_bc_wr": best_eval_bc_wr,
+                            "best_eval_plat_wr": best_eval_plat_wr,
+                            "learner_elo": pool.learner_elo,
+                        },
+                    )
             if cfg.eval_vs_init and ref_model is not None:
                 bc_res = evaluate_vs_model(
                     model=model,
@@ -627,10 +693,11 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                             "total_env_steps": total_env_steps,
                             "best_eval_wr": best_eval_wr,
                             "best_eval_bc_wr": best_eval_bc_wr,
+                            "best_eval_plat_wr": best_eval_plat_wr,
                             "learner_elo": pool.learner_elo,
                         },
                     )
-                model.train()
+            model.train()
 
         if ckpt_dir is not None and cfg.snapshot_every > 0 and (
             upd % cfg.snapshot_every == 0 or upd == cfg.total_updates
@@ -648,7 +715,15 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 mkind, _oside, oname = env_match[i]
                 if mkind == "league" and oname not in pool.entries:
                     env_match[i] = _sample_env_opponent(
-                        rng, pool, p_self, p_league, p_heur, i, upd, active_snaps=active_snaps
+                        rng,
+                        pool,
+                        p_self,
+                        p_league,
+                        p_heur,
+                        i,
+                        upd,
+                        active_snaps=active_snaps,
+                        p_plat=p_plat,
                     )
             save_checkpoint(
                 latest_path,
@@ -659,6 +734,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     "total_env_steps": total_env_steps,
                     "best_eval_wr": best_eval_wr,
                     "best_eval_bc_wr": best_eval_bc_wr,
+                    "best_eval_plat_wr": best_eval_plat_wr,
                     "learner_elo": pool.learner_elo,
                     "optimizer_state": opt.state_dict(),
                 },
@@ -682,8 +758,10 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "lr": cur_lr,
             "learner_elo": float(pool.learner_elo),
             "eval_wr": eval_wr,
+            "eval_plat_wr": eval_plat_wr,
             "eval_bc_wr": eval_bc_wr,
             "best_eval_wr": float(best_eval_wr),
+            "best_eval_plat_wr": float(best_eval_plat_wr),
             "best_eval_bc_wr": float(best_eval_bc_wr),
             "steps_per_sec": float((cfg.rollout_steps * n_envs) / upd_elapsed),
             "elapsed_total_secs": float(time.perf_counter() - run_start_t),
@@ -696,12 +774,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
 
         if (cfg.log_every > 0 and upd % cfg.log_every == 0) or eval_wr is not None or upd == cfg.total_updates:
             eval_s = f" eval_wr={eval_wr:.3f}" if eval_wr is not None else ""
+            eval_pl_s = f" eval_plat={eval_plat_wr:.3f}" if eval_plat_wr is not None else ""
             eval_bc_s = f" eval_bc={eval_bc_wr:.3f}" if eval_bc_wr is not None else ""
             print(
                 f"[ppo {cfg.mode}] upd={upd}/{cfg.total_updates} steps={total_env_steps} "
                 f"wave={rec['mean_wave']:.2f} vf={rec['vf_loss']:.4f} ent={rec['entropy']:.3f} "
                 f"kl={rec['bc_kl']:.3f} elo={rec['learner_elo']:.1f} "
-                f"sps={rec['steps_per_sec']:.0f}{eval_s}{eval_bc_s}",
+                f"sps={rec['steps_per_sec']:.0f}{eval_s}{eval_pl_s}{eval_bc_s}",
                 flush=True,
             )
 
@@ -785,6 +864,100 @@ def evaluate_vs_heuristic(
                 at_np[i] = h_at[i]
                 a0_np[i] = h_a0[i]
                 a1_np[i] = h_a1[i]
+
+        state = vec.step_all(at_np, a0_np, a1_np)
+        newly_done = state["dones"] & (~done_flags)
+        if newly_done.any():
+            winners = np.where(newly_done, state["winners"], winners)
+            done_flags |= newly_done
+        guard += 1
+
+    policy_wins = 0
+    policy_losses = 0
+    draws = 0
+    for i in range(games):
+        w = int(winners[i])
+        if w == 0:
+            draws += 1
+        elif (w == 1 and policy_west[i]) or (w == -1 and not policy_west[i]):
+            policy_wins += 1
+        else:
+            policy_losses += 1
+
+    return {
+        "games": games,
+        "mode": mode,
+        "wins": policy_wins,
+        "losses": policy_losses,
+        "draws": draws,
+        "win_rate": policy_wins / max(1, games),
+    }
+
+
+@torch.no_grad()
+def evaluate_vs_platinum(
+    model: Ltd2ActorCritic,
+    map_dir: str,
+    mode: str = "2v2",
+    games: int = 16,
+    device: str = "auto",
+    max_waves: int = 21,
+    base_seed: int = 5500,
+    deterministic: bool = True,
+    use_amp: bool = False,
+    num_threads: int | None = None,
+) -> dict[str, Any]:
+    """Evaluates `model` against Rust `PlatinumBot` equally from West and East sides."""
+    dev = _select_device(device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    model = model.to(dev).eval()
+    vec = ltd2_env_rs.PyVecEnv(
+        map_dir,
+        mode=mode,
+        num_envs=games,
+        base_seed=base_seed,
+        max_waves=max_waves,
+        auto_reset=False,
+        num_threads=num_threads,
+    )
+    state = vec.reset_all()
+    done_flags = np.zeros(games, dtype=bool)
+    winners = np.zeros(games, dtype=np.int8)
+    policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
+
+    guard = 0
+    while not bool(done_flags.all()) and guard < 15_000:
+        obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
+        masks_t = masks_np_to_torch(state, dev)
+        with torch.inference_mode(), amp_ctx:
+            at_t, a0_t, a1_t, _, _, _ = model.act(
+                obs_t, masks_t, deterministic=deterministic, need_entropy=False
+            )
+
+        act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+        at_np = act_cpu[:, 0].astype(np.uint8)
+        a0_np = act_cpu[:, 1].astype(np.int32)
+        a1_np = act_cpu[:, 2].astype(np.int32)
+        p_at, p_a0, p_a1 = vec.platinum_actions()
+
+        slots = state["current_slots"]
+        for i in range(games):
+            if done_flags[i]:
+                at_np[i] = 0
+                a0_np[i] = 0
+                a1_np[i] = 0
+                continue
+            slot_west = int(slots[i]) <= 4
+            if slot_west != bool(policy_west[i]):
+                at_np[i] = p_at[i]
+                a0_np[i] = p_a0[i]
+                a1_np[i] = p_a1[i]
 
         state = vec.step_all(at_np, a0_np, a1_np)
         newly_done = state["dones"] & (~done_flags)
