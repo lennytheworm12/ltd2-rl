@@ -1,8 +1,11 @@
-"""Parallel multi-wave lookahead search distillation (DAgger + forward-KL over PyEnvSnapshot)."""
+"""Parallel multi-wave lookahead search distillation, sharded offline dataset pipeline, and soft teacher warm-start."""
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import asdict, dataclass
+import json
+import math
 from pathlib import Path
 import time
 from typing import Any
@@ -14,11 +17,13 @@ import torch
 from ltd2_rl.action_codec import ActionType
 from ltd2_rl.model import (
     Ltd2ActorCritic,
+    PolicyConfig,
+    grid_np_to_torch,
     load_checkpoint,
     masks_np_to_torch,
     save_checkpoint,
 )
-from ltd2_rl.ppo import _select_device, evaluate_vs_model
+from ltd2_rl.ppo import _select_device, evaluate_vs_model, evaluate_vs_platinum
 
 
 MASK_KEYS: tuple[str, ...] = (
@@ -45,6 +50,16 @@ class SearchDistillConfig:
     out_ckpt: str | None = None
     mode: str = "1v1"
     opponent_ckpt: str | None = None
+    opponent_platinum: bool = False
+    student_ckpt: str | None = None
+    student_arch: str | None = None  # None = fine-tune init_ckpt; "v2" = fresh v2 student from teacher search
+    student_hidden_dim: int = 640
+    student_num_blocks: int = 5
+    student_spatial_channels: int = 112
+    student_spatial_blocks: int = 4
+    student_unit_emb_dim: int = 32
+    student_value_bins: int = 51
+    student_aux_leak_head: bool = False
     num_roots: int = 64
     roots_per_batch: int = 16
     num_branches: int = 8
@@ -62,8 +77,10 @@ class SearchDistillConfig:
     anchor_kl_coef: float = 0.02
     max_grad_norm: float = 0.5
     eval_games: int = 16
+    eval_vs_platinum: bool = False
     base_seed: int = 2000
     device: str = "auto"
+    use_amp: bool = False
     num_threads: int | None = None
     collection_envs: int = 16
     max_collect_steps: int = 2500
@@ -126,8 +143,10 @@ def collect_root_snapshots(
             break
 
         obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
+        grid_t = grid_np_to_torch(state, dev)
         masks_t = masks_np_to_torch(state, dev)
-        is_opp = (slots > 4) & (opp_model is not None)
+        use_plat_opp = cfg.opponent_platinum and opp_model is None
+        is_opp = (slots > 4) & ((opp_model is not None) | use_plat_opp)
 
         at_np = np.zeros(n_envs, dtype=np.uint8)
         a0_np = np.zeros(n_envs, dtype=np.int32)
@@ -137,9 +156,14 @@ def collect_root_snapshots(
         if len(pol_idx) > 0:
             idx_t = torch.as_tensor(pol_idx, device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
+            sub_grid = grid_t[idx_t] if grid_t is not None else None
             with torch.inference_mode():
                 at_t, a0_t, a1_t, _, _, _ = model.act(
-                    obs_t[idx_t], sub_masks, deterministic=False, need_entropy=False
+                    obs_t[idx_t],
+                    sub_masks,
+                    deterministic=False,
+                    need_entropy=False,
+                    unit_id_grid=sub_grid,
                 )
             act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
             at_np[pol_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -150,14 +174,25 @@ def collect_root_snapshots(
             opp_idx = np.flatnonzero(is_opp)
             idx_t = torch.as_tensor(opp_idx, device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
+            sub_grid = grid_t[idx_t] if grid_t is not None else None
             with torch.inference_mode():
                 at_t, a0_t, a1_t, _, _, _ = opp_model.act(
-                    obs_t[idx_t], sub_masks, deterministic=False, need_entropy=False
+                    obs_t[idx_t],
+                    sub_masks,
+                    deterministic=False,
+                    need_entropy=False,
+                    unit_id_grid=sub_grid,
                 )
             act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
             at_np[opp_idx] = act_cpu[:, 0].astype(np.uint8)
             a0_np[opp_idx] = act_cpu[:, 1].astype(np.int32)
             a1_np[opp_idx] = act_cpu[:, 2].astype(np.int32)
+        elif use_plat_opp and is_opp.any():
+            p_at, p_a0, p_a1 = vec.platinum_actions()
+            opp_idx = np.flatnonzero(is_opp)
+            at_np[opp_idx] = p_at[opp_idx]
+            a0_np[opp_idx] = p_a0[opp_idx]
+            a1_np[opp_idx] = p_a1[opp_idx]
 
         state = vec.step_all(at_np, a0_np, a1_np)
         dones = state["dones"]
@@ -180,6 +215,7 @@ def search_and_extract_targets(
     chunk_roots = max(1, cfg.roots_per_batch)
 
     obs_chunks: list[np.ndarray] = []
+    grid_chunks: list[np.ndarray] = []
     mask_chunks: dict[str, list[np.ndarray]] = {k: [] for k in MASK_KEYS}
     atype_list: list[int] = []
     arg0_list: list[int] = []
@@ -239,6 +275,7 @@ def search_and_extract_targets(
             saved_states.append(state)
 
             obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
+            grid_t = grid_np_to_torch(state, dev)
             masks_t = masks_np_to_torch(state, dev)
 
             at_np = np.zeros(total_b, dtype=np.uint8)
@@ -248,14 +285,15 @@ def search_and_extract_targets(
             active = ~settled_b
             root_team_west = root_slots <= 4
             cur_west = slots <= 4
-            is_opp = active & (cur_west != root_team_west) & (opp_model is not None)
+            use_plat_opp = cfg.opponent_platinum and opp_model is None
+            is_opp = active & (cur_west != root_team_west) & ((opp_model is not None) | use_plat_opp)
             is_root_turn = active & (slots == root_slots) & (waves == root_waves)
 
             # Group 1: baseline greedy root-wave turn (or deterministic if opp not separate)
             greedy_mask = active & is_root_turn & is_baseline
             # Group 2: diversified exploratory root-wave turn
             explore_mask = active & is_root_turn & (~is_baseline)
-            # Group 3: opponent turn when separate opponent_ckpt provided
+            # Group 3: opponent turn when separate opponent_ckpt or PlatinumBot provided
             # Group 4: remaining learner-model turns (later waves / teammate / self-play opponent)
             other_pol_mask = active & (~greedy_mask) & (~explore_mask) & (~is_opp)
 
@@ -263,9 +301,14 @@ def search_and_extract_targets(
                 g_idx = np.flatnonzero(greedy_mask)
                 idx_t = torch.as_tensor(g_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
+                sub_g = grid_t[idx_t] if grid_t is not None else None
                 with torch.inference_mode():
                     at_t, a0_t, a1_t, _, _, _ = model.act(
-                        obs_t[idx_t], sub_m, deterministic=True, need_entropy=False
+                        obs_t[idx_t],
+                        sub_m,
+                        deterministic=True,
+                        need_entropy=False,
+                        unit_id_grid=sub_g,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[g_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -276,6 +319,7 @@ def search_and_extract_targets(
                 e_idx = np.flatnonzero(explore_mask)
                 idx_t = torch.as_tensor(e_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
+                sub_g = grid_t[idx_t] if grid_t is not None else None
 
                 # Force distinct legal initial action types across branches 1..K-1 on their first move
                 # so Build/Upgrade/Worker/Merc lines are always explored even under peaked BC priors.
@@ -301,6 +345,7 @@ def search_and_extract_targets(
                         deterministic=False,
                         need_entropy=False,
                         temperature=cfg.search_temp,
+                        unit_id_grid=sub_g,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[e_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -311,6 +356,7 @@ def search_and_extract_targets(
                 o_idx = np.flatnonzero(other_pol_mask)
                 idx_t = torch.as_tensor(o_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
+                sub_g = grid_t[idx_t] if grid_t is not None else None
                 with torch.inference_mode():
                     at_t, a0_t, a1_t, _, _, _ = model.act(
                         obs_t[idx_t],
@@ -318,6 +364,7 @@ def search_and_extract_targets(
                         deterministic=False,
                         need_entropy=False,
                         temperature=cfg.opp_temp,
+                        unit_id_grid=sub_g,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[o_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -328,6 +375,7 @@ def search_and_extract_targets(
                 op_idx = np.flatnonzero(is_opp)
                 idx_t = torch.as_tensor(op_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
+                sub_g = grid_t[idx_t] if grid_t is not None else None
                 with torch.inference_mode():
                     at_t, a0_t, a1_t, _, _, _ = opp_model.act(
                         obs_t[idx_t],
@@ -335,11 +383,18 @@ def search_and_extract_targets(
                         deterministic=False,
                         need_entropy=False,
                         temperature=cfg.opp_temp,
+                        unit_id_grid=sub_g,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[op_idx] = act_cpu[:, 0].astype(np.uint8)
                 a0_np[op_idx] = act_cpu[:, 1].astype(np.int32)
                 a1_np[op_idx] = act_cpu[:, 2].astype(np.int32)
+            elif use_plat_opp and is_opp.any():
+                p_at, p_a0, p_a1 = vec.platinum_actions()
+                op_idx = np.flatnonzero(is_opp)
+                at_np[op_idx] = p_at[op_idx]
+                a0_np[op_idx] = p_a0[op_idx]
+                a1_np[op_idx] = p_a1[op_idx]
 
             for bi in np.flatnonzero(is_root_turn):
                 bi_i = int(bi)
@@ -357,7 +412,10 @@ def search_and_extract_targets(
         # Score leaf states: exact +/-1/0 on terminal games, else clipped critic V(s).
         with torch.inference_mode():
             leaf_vals = (
-                model.value(torch.as_tensor(state["obs"], device=dev, dtype=torch.float32))
+                model.value(
+                    torch.as_tensor(state["obs"], device=dev, dtype=torch.float32),
+                    unit_id_grid=grid_np_to_torch(state, dev),
+                )
                 .float()
                 .cpu()
                 .numpy()
@@ -399,6 +457,11 @@ def search_and_extract_targets(
             # Extract per-step slices for this winning branch.
             b_obs = np.stack([saved_states[sid]["obs"][best_idx] for sid in step_ids], axis=0)
             obs_chunks.append(b_obs.astype(np.float32))
+            if "unit_id_grid" in saved_states[0]:
+                b_grid = np.stack(
+                    [saved_states[sid]["unit_id_grid"][best_idx] for sid in step_ids], axis=0
+                )
+                grid_chunks.append(b_grid.astype(np.uint16))
             for k in MASK_KEYS:
                 b_m = np.stack([saved_states[sid][k][best_idx] for sid in step_ids], axis=0)
                 mask_chunks[k].append(b_m)
@@ -425,6 +488,8 @@ def search_and_extract_targets(
         "weights": np.asarray(weight_list, dtype=np.float32),
         "value_target": np.asarray(vtarget_list, dtype=np.float32),
     }
+    if grid_chunks:
+        dataset["unit_id_grid"] = np.concatenate(grid_chunks, axis=0)
     for k in MASK_KEYS:
         dataset[k] = np.concatenate(mask_chunks[k], axis=0)
 
@@ -436,18 +501,92 @@ def search_and_extract_targets(
     }
 
 
-def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, dict[str, Any]]:
-    """Collects live states, searches lookahead branches in Rust, and distills winning lines."""
+def save_distill_shard(shard_path: str | Path, dataset: dict[str, np.ndarray]) -> dict[str, Any]:
+    """Saves a search/distillation dataset shard in compact float16/uint16/bool NPZ format."""
+    p = Path(shard_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, np.ndarray] = {
+        "obs": dataset["obs"].astype(np.float16),
+        "atype": dataset["atype"].astype(np.uint8),
+        "arg0": dataset["arg0"].astype(np.int16),
+        "arg1": dataset["arg1"].astype(np.int16),
+        "weights": dataset["weights"].astype(np.float32),
+        "value_target": dataset["value_target"].astype(np.float32),
+    }
+    if "unit_id_grid" in dataset:
+        payload["unit_id_grid"] = dataset["unit_id_grid"].astype(np.uint16)
+    for k in MASK_KEYS:
+        payload[k] = dataset[k].astype(np.bool_)
+    np.savez_compressed(p, **payload)
+    return {"path": str(p), "num_samples": int(dataset["obs"].shape[0])}
+
+
+def load_distill_shard(shard_path: str | Path) -> dict[str, np.ndarray]:
+    """Loads a saved distillation shard back into training-ready numpy arrays."""
+    raw = np.load(shard_path)
+    out: dict[str, np.ndarray] = {
+        "obs": raw["obs"].astype(np.float32),
+        "atype": raw["atype"].astype(np.int64),
+        "arg0": raw["arg0"].astype(np.int64),
+        "arg1": raw["arg1"].astype(np.int64),
+        "weights": raw["weights"].astype(np.float32),
+        "value_target": raw["value_target"].astype(np.float32),
+    }
+    if "unit_id_grid" in raw:
+        out["unit_id_grid"] = raw["unit_id_grid"].astype(np.int32)
+    for k in MASK_KEYS:
+        out[k] = raw[k].astype(np.bool_)
+    return out
+
+
+def _build_student_model(
+    cfg: SearchDistillConfig, dev: torch.device
+) -> tuple[Ltd2ActorCritic, dict[str, Any]]:
+    if cfg.student_ckpt:
+        return load_checkpoint(cfg.student_ckpt, device=dev)
+    if cfg.student_arch is None:
+        return load_checkpoint(cfg.init_ckpt, device=dev)
+    bridge = ltd2_env_rs.EnvBridge(cfg.map_dir)
+    if cfg.student_arch == "v2":
+        pol_cfg = PolicyConfig.v2_from_bridge(
+            bridge,
+            hidden_dim=cfg.student_hidden_dim,
+            num_blocks=cfg.student_num_blocks,
+            spatial_channels=cfg.student_spatial_channels,
+            spatial_blocks=cfg.student_spatial_blocks,
+            unit_emb_dim=cfg.student_unit_emb_dim,
+            value_bins=cfg.student_value_bins,
+            aux_leak_head=cfg.student_aux_leak_head,
+        )
+    else:
+        pol_cfg = PolicyConfig.from_bridge(
+            bridge,
+            hidden_dim=cfg.student_hidden_dim,
+            num_blocks=cfg.student_num_blocks,
+            use_spatial=True,
+            spatial_channels=cfg.student_spatial_channels,
+            arch_version="v1",
+            value_bins=cfg.student_value_bins,
+            aux_leak_head=cfg.student_aux_leak_head,
+        )
+    return Ltd2ActorCritic(pol_cfg).to(dev), {"student_arch": cfg.student_arch}
+
+
+def generate_search_shards(
+    cfg: SearchDistillConfig,
+    shard_dir: str | Path,
+    roots_per_shard: int = 256,
+) -> dict[str, Any]:
+    """Generates offline lookahead-verified transition shards locally on PC CPU (0 Colab CU)."""
     t0 = time.perf_counter()
     dev = _select_device(cfg.device)
     if dev.type == "cuda":
         torch.set_float32_matmul_precision("high")
     torch.manual_seed(cfg.base_seed)
 
-    model, init_extra = load_checkpoint(cfg.init_ckpt, device=dev)
-    anchor_model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
-    anchor_model.eval()
-    for p in anchor_model.parameters():
+    teacher, _ = load_checkpoint(cfg.init_ckpt, device=dev)
+    teacher.eval()
+    for p in teacher.parameters():
         p.requires_grad_(False)
 
     opp_model: Ltd2ActorCritic | None = None
@@ -457,13 +596,228 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
         for p in opp_model.parameters():
             p.requires_grad_(False)
 
-    roots = collect_root_snapshots(cfg, model, opp_model, dev)
-    dataset, search_stats = search_and_extract_targets(cfg, roots, model, opp_model, dev)
+    out_dir = Path(shard_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    existing = sorted(out_dir.glob("shard_*.npz"))
+    shard_idx = len(existing)
+
+    remaining = cfg.num_roots
+    total_targets = 0
+    total_improved = 0
+    total_eval_roots = 0
+    shards_written: list[dict[str, Any]] = []
+
+    while remaining > 0:
+        n_this = min(remaining, max(1, roots_per_shard))
+        sub_cfg = SearchDistillConfig(**{**asdict(cfg), "num_roots": n_this, "base_seed": cfg.base_seed + shard_idx * 10_000})
+        roots = collect_root_snapshots(sub_cfg, teacher, opp_model, dev)
+        dataset, stats = search_and_extract_targets(sub_cfg, roots, teacher, opp_model, dev)
+        total_eval_roots += int(stats["evaluated_roots"])
+        total_improved += int(stats["improved_roots"])
+        if int(stats["num_targets"]) > 0:
+            sp = out_dir / f"shard_{shard_idx:05d}.npz"
+            info = save_distill_shard(sp, dataset)
+            shards_written.append(info)
+            total_targets += int(info["num_samples"])
+            shard_idx += 1
+        remaining -= n_this
+
+    manifest = {
+        "mode": cfg.mode,
+        "teacher_ckpt": cfg.init_ckpt,
+        "shards": shards_written,
+        "total_targets": total_targets,
+        "evaluated_roots": total_eval_roots,
+        "improved_roots": total_improved,
+        "elapsed_secs": float(time.perf_counter() - t0),
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def train_from_shards(
+    cfg: SearchDistillConfig,
+    shard_dir: str | Path,
+) -> tuple[Ltd2ActorCritic, dict[str, Any]]:
+    """Trains a v2 (or v1) model + HL-Gauss critic for multiple epochs over offline shards (Colab or local GPU)."""
+    t0 = time.perf_counter()
+    dev = _select_device(cfg.device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (cfg.use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    torch.manual_seed(cfg.base_seed)
+
+    shard_paths = sorted(Path(shard_dir).glob("shard_*.npz"))
+    if not shard_paths:
+        raise FileNotFoundError(f"no shard_*.npz files found in {shard_dir}")
+
+    student, init_extra = _build_student_model(cfg, dev)
+    anchor_model: Ltd2ActorCritic | None = None
+    if cfg.anchor_kl_coef > 0.0 and cfg.init_ckpt:
+        anchor_model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
+        anchor_model.eval()
+        for p in anchor_model.parameters():
+            p.requires_grad_(False)
+
+    opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=1e-4)
+    total_epochs = max(1, cfg.distill_epochs)
+    epoch_losses: list[float] = []
+    epoch_entropies: list[float] = []
+    total_samples = 0
+    rng = np.random.default_rng(cfg.base_seed)
+
+    for ep in range(1, total_epochs + 1):
+        # Cosine LR decay across epochs (down to 10% of initial LR).
+        cos_mult = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (ep - 1) / max(1, total_epochs)))
+        for pg in opt.param_groups:
+            pg["lr"] = cfg.lr * cos_mult
+
+        order = rng.permutation(len(shard_paths))
+        loss_sum = 0.0
+        ent_sum = 0.0
+        batches = 0
+        student.train()
+
+        for si in order:
+            ds = load_distill_shard(shard_paths[int(si)])
+            n = int(ds["obs"].shape[0])
+            if ep == 1:
+                total_samples += n
+            obs_t = torch.from_numpy(ds["obs"]).to(dev)
+            grid_t = (
+                torch.from_numpy(ds["unit_id_grid"]).to(dev, dtype=torch.long)
+                if "unit_id_grid" in ds
+                else None
+            )
+            atype_t = torch.from_numpy(ds["atype"]).to(dev)
+            arg0_t = torch.from_numpy(ds["arg0"]).to(dev)
+            arg1_t = torch.from_numpy(ds["arg1"]).to(dev)
+            weight_t = torch.from_numpy(ds["weights"]).to(dev)
+            vt_t = torch.from_numpy(ds["value_target"]).to(dev)
+            masks_t = {k: torch.from_numpy(ds[k]).to(dev) for k in MASK_KEYS}
+
+            perm = torch.randperm(n, device=dev)
+            mb = min(cfg.batch_size, n)
+            for start in range(0, n, mb):
+                idx = perm[start : start + mb]
+                mb_masks = {k: v[idx] for k, v in masks_t.items()}
+                mb_grid = grid_t[idx] if grid_t is not None else None
+                with amp_ctx:
+                    loss, stats = student.masked_distillation_loss(
+                        obs_t[idx],
+                        mb_masks,
+                        atype_t[idx],
+                        arg0_t[idx],
+                        arg1_t[idx],
+                        weights=weight_t[idx],
+                        value_target=vt_t[idx],
+                        value_coef=cfg.value_coef,
+                        unit_id_grid=mb_grid,
+                    )
+                    if anchor_model is not None and cfg.anchor_kl_coef > 0.0:
+                        kl = student.kl_action_type_to(
+                            anchor_model, obs_t[idx], mb_masks, unit_id_grid=mb_grid
+                        )
+                        loss = loss + cfg.anchor_kl_coef * kl
+
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite shard distillation loss at epoch {ep}: {loss.item()}")
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), cfg.max_grad_norm)
+                opt.step()
+                loss_sum += float(stats["loss"])
+                ent_sum += float(stats["entropy"])
+                batches += 1
+
+        epoch_losses.append(loss_sum / max(1, batches))
+        epoch_entropies.append(ent_sum / max(1, batches))
+
+    eval_vs_init: dict[str, Any] | None = None
+    if cfg.eval_games > 0 and cfg.init_ckpt:
+        ref_eval = anchor_model if anchor_model is not None else load_checkpoint(cfg.init_ckpt, device=dev)[0]
+        eval_vs_init = evaluate_vs_model(
+            model=student,
+            opponent_model=ref_eval,
+            map_dir=cfg.map_dir,
+            mode=cfg.mode,
+            games=cfg.eval_games,
+            device=str(dev),
+            max_waves=cfg.max_waves,
+            use_amp=cfg.use_amp,
+            num_threads=cfg.num_threads,
+        )
+
+    eval_plat: dict[str, Any] | None = None
+    if cfg.eval_vs_platinum and cfg.eval_games > 0:
+        eval_plat = evaluate_vs_platinum(
+            model=student,
+            map_dir=cfg.map_dir,
+            mode=cfg.mode,
+            games=cfg.eval_games,
+            device=str(dev),
+            max_waves=cfg.max_waves,
+            use_amp=cfg.use_amp,
+            num_threads=cfg.num_threads,
+        )
+
+    summary = {
+        "num_shards": len(shard_paths),
+        "total_samples": total_samples,
+        "epoch_losses": epoch_losses,
+        "epoch_entropies": epoch_entropies,
+        "eval_vs_init": eval_vs_init,
+        "eval_vs_platinum": eval_plat,
+        "elapsed_secs": float(time.perf_counter() - t0),
+    }
+    if cfg.out_ckpt:
+        save_checkpoint(cfg.out_ckpt, student, extra={**init_extra, "train_shards": summary})
+    return student, summary
+
+
+def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, dict[str, Any]]:
+    """Collects live states, searches lookahead branches in Rust, and distills winning lines."""
+    t0 = time.perf_counter()
+    dev = _select_device(cfg.device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (cfg.use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    torch.manual_seed(cfg.base_seed)
+
+    teacher_model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
+    teacher_model.eval()
+    for p in teacher_model.parameters():
+        p.requires_grad_(False)
+
+    model, init_extra = _build_student_model(cfg, dev)
+
+    opp_model: Ltd2ActorCritic | None = None
+    if cfg.opponent_ckpt:
+        opp_model, _ = load_checkpoint(cfg.opponent_ckpt, device=dev)
+        opp_model.eval()
+        for p in opp_model.parameters():
+            p.requires_grad_(False)
+
+    roots = collect_root_snapshots(cfg, teacher_model, opp_model, dev)
+    dataset, search_stats = search_and_extract_targets(cfg, roots, teacher_model, opp_model, dev)
 
     n = int(search_stats["num_targets"])
     epoch_losses: list[float] = []
     if n > 0:
         obs_t = torch.from_numpy(dataset["obs"]).to(dev)
+        grid_t = (
+            torch.from_numpy(dataset["unit_id_grid"].astype(np.int32)).to(dev, dtype=torch.long)
+            if "unit_id_grid" in dataset
+            else None
+        )
         atype_t = torch.from_numpy(dataset["atype"]).to(dev)
         arg0_t = torch.from_numpy(dataset["arg0"]).to(dev)
         arg1_t = torch.from_numpy(dataset["arg1"]).to(dev)
@@ -482,19 +836,24 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
             for start in range(0, n, mb):
                 idx = perm[start : start + mb]
                 mb_masks = {k: v[idx] for k, v in masks_t.items()}
-                loss, _ = model.masked_distillation_loss(
-                    obs_t[idx],
-                    mb_masks,
-                    atype_t[idx],
-                    arg0_t[idx],
-                    arg1_t[idx],
-                    weights=weight_t[idx],
-                    value_target=vt_t[idx],
-                    value_coef=cfg.value_coef,
-                )
-                if cfg.anchor_kl_coef > 0.0:
-                    kl = model.kl_action_type_to(anchor_model, obs_t[idx], mb_masks)
-                    loss = loss + cfg.anchor_kl_coef * kl
+                mb_grid = grid_t[idx] if grid_t is not None else None
+                with amp_ctx:
+                    loss, _ = model.masked_distillation_loss(
+                        obs_t[idx],
+                        mb_masks,
+                        atype_t[idx],
+                        arg0_t[idx],
+                        arg1_t[idx],
+                        weights=weight_t[idx],
+                        value_target=vt_t[idx],
+                        value_coef=cfg.value_coef,
+                        unit_id_grid=mb_grid,
+                    )
+                    if cfg.anchor_kl_coef > 0.0:
+                        kl = model.kl_action_type_to(
+                            teacher_model, obs_t[idx], mb_masks, unit_id_grid=mb_grid
+                        )
+                        loss = loss + cfg.anchor_kl_coef * kl
 
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite search distillation loss: {loss.item()}")
@@ -511,12 +870,26 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
     if cfg.eval_games > 0:
         eval_vs_init = evaluate_vs_model(
             model=model,
-            opponent_model=anchor_model,
+            opponent_model=teacher_model,
             map_dir=cfg.map_dir,
             mode=cfg.mode,
             games=cfg.eval_games,
             device=str(dev),
             max_waves=cfg.max_waves,
+            use_amp=cfg.use_amp,
+            num_threads=cfg.num_threads,
+        )
+
+    eval_plat: dict[str, Any] | None = None
+    if cfg.eval_vs_platinum and cfg.eval_games > 0:
+        eval_plat = evaluate_vs_platinum(
+            model=model,
+            map_dir=cfg.map_dir,
+            mode=cfg.mode,
+            games=cfg.eval_games,
+            device=str(dev),
+            max_waves=cfg.max_waves,
+            use_amp=cfg.use_amp,
             num_threads=cfg.num_threads,
         )
 
@@ -530,6 +903,7 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
                     **search_stats,
                     "epoch_losses": epoch_losses,
                     "eval_vs_init": eval_vs_init,
+                    "eval_vs_platinum": eval_plat,
                     "config": asdict(cfg),
                 },
             },
@@ -540,6 +914,257 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
         "roots_collected": len(roots),
         "epoch_losses": epoch_losses,
         "eval_vs_init": eval_vs_init,
+        "eval_vs_platinum": eval_plat,
         "elapsed_secs": float(time.perf_counter() - t0),
     }
     return model, summary
+
+
+@dataclass
+class SoftDistillConfig:
+    """Config for Step C Option 1: soft temperature-scaled teacher warm-start into a v2 student."""
+
+    map_dir: str
+    teacher_ckpt: str
+    out_ckpt: str | None = None
+    mode: str = "2v2"
+    num_envs: int = 32
+    rollout_steps: int = 256
+    rounds: int = 8
+    platinum_prob: float = 0.35
+    teacher_temp: float = 1.75
+    min_entropy: float = 1.0  # Stop early once student entropy hits floor (avoid sharp habit lock-in)
+    epochs_per_round: int = 2
+    batch_size: int = 256
+    lr: float = 3e-4
+    value_coef: float = 0.5
+    sub_nll_coef: float = 0.5
+    max_grad_norm: float = 1.0
+    student_arch: str = "v2"
+    hidden_dim: int = 640
+    num_blocks: int = 5
+    spatial_channels: int = 112
+    spatial_blocks: int = 4
+    unit_emb_dim: int = 32
+    value_bins: int = 51
+    aux_leak_head: bool = False
+    max_waves: int = 21
+    base_seed: int = 3000
+    device: str = "auto"
+    use_amp: bool = False
+    num_threads: int | None = None
+
+
+def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict[str, Any]]:
+    """Soft-distills macro economy/wave intuition from a teacher into a fresh v2 student at T=1.5-2.0.
+
+    Stops early if policy entropy reaches `cfg.min_entropy` so the v2 student stays plastic for online PPO.
+    """
+    t0 = time.perf_counter()
+    dev = _select_device(cfg.device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (cfg.use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    torch.manual_seed(cfg.base_seed)
+    rng = np.random.default_rng(cfg.base_seed)
+
+    teacher, _ = load_checkpoint(cfg.teacher_ckpt, device=dev)
+    teacher.eval()
+    for p in teacher.parameters():
+        p.requires_grad_(False)
+
+    bridge = ltd2_env_rs.EnvBridge(cfg.map_dir)
+    if cfg.student_arch == "v2":
+        pol_cfg = PolicyConfig.v2_from_bridge(
+            bridge,
+            hidden_dim=cfg.hidden_dim,
+            num_blocks=cfg.num_blocks,
+            spatial_channels=cfg.spatial_channels,
+            spatial_blocks=cfg.spatial_blocks,
+            unit_emb_dim=cfg.unit_emb_dim,
+            value_bins=cfg.value_bins,
+            aux_leak_head=cfg.aux_leak_head,
+        )
+    else:
+        pol_cfg = PolicyConfig.from_bridge(
+            bridge,
+            hidden_dim=cfg.hidden_dim,
+            num_blocks=cfg.num_blocks,
+            use_spatial=True,
+            spatial_channels=cfg.spatial_channels,
+            arch_version="v1",
+            value_bins=cfg.value_bins,
+            aux_leak_head=cfg.aux_leak_head,
+        )
+    student = Ltd2ActorCritic(pol_cfg).to(dev)
+    opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=1e-4)
+
+    vec = ltd2_env_rs.PyVecEnv(
+        cfg.map_dir,
+        mode=cfg.mode,
+        num_envs=cfg.num_envs,
+        base_seed=cfg.base_seed,
+        max_waves=cfg.max_waves,
+        auto_reset=True,
+        num_threads=cfg.num_threads,
+    )
+    state = vec.reset_all()
+    env_plat_side = [
+        (1 if (i % 2 == 0) else -1) if rng.random() < cfg.platinum_prob else 0
+        for i in range(cfg.num_envs)
+    ]
+
+    round_logs: list[dict[str, Any]] = []
+    stopped_early_entropy = False
+    total_samples = 0
+
+    for rnd in range(1, cfg.rounds + 1):
+        obs_buf: list[np.ndarray] = []
+        grid_buf: list[np.ndarray] = []
+        mask_buf: dict[str, list[np.ndarray]] = {k: [] for k in MASK_KEYS}
+        at_buf: list[np.ndarray] = []
+        a0_buf: list[np.ndarray] = []
+        a1_buf: list[np.ndarray] = []
+
+        for _step in range(cfg.rollout_steps):
+            obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
+            grid_t = grid_np_to_torch(state, dev)
+            masks_t = masks_np_to_torch(state, dev)
+            slots = state["current_slots"]
+
+            with torch.inference_mode(), amp_ctx:
+                at_t, a0_t, a1_t, _, _, _ = teacher.act(
+                    obs_t,
+                    masks_t,
+                    deterministic=False,
+                    need_entropy=False,
+                    temperature=cfg.teacher_temp,
+                    unit_id_grid=grid_t,
+                )
+            act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+            at_np = act_cpu[:, 0].astype(np.uint8)
+            a0_np = act_cpu[:, 1].astype(np.int32)
+            a1_np = act_cpu[:, 2].astype(np.int32)
+
+            is_plat = np.zeros(cfg.num_envs, dtype=bool)
+            for i in range(cfg.num_envs):
+                ps = env_plat_side[i]
+                if ps == 0:
+                    continue
+                is_west = int(slots[i]) <= 4
+                if (ps == 1 and not is_west) or (ps == -1 and is_west):
+                    is_plat[i] = True
+
+            if is_plat.any():
+                p_at, p_a0, p_a1 = vec.platinum_actions()
+                p_idx = np.flatnonzero(is_plat)
+                at_np[p_idx] = p_at[p_idx]
+                a0_np[p_idx] = p_a0[p_idx]
+                a1_np[p_idx] = p_a1[p_idx]
+
+            # Keep teacher-turn transitions for soft distillation.
+            t_idx = np.flatnonzero(~is_plat)
+            if len(t_idx) > 0:
+                obs_buf.append(state["obs"][t_idx])
+                if "unit_id_grid" in state:
+                    grid_buf.append(state["unit_id_grid"][t_idx])
+                for k in MASK_KEYS:
+                    mask_buf[k].append(state[k][t_idx])
+                at_buf.append(at_np[t_idx].astype(np.int64))
+                a0_buf.append(a0_np[t_idx].astype(np.int64))
+                a1_buf.append(a1_np[t_idx].astype(np.int64))
+
+            state = vec.step_all(at_np, a0_np, a1_np)
+            dones = state["dones"]
+            for i in range(cfg.num_envs):
+                if bool(dones[i]):
+                    env_plat_side[i] = (
+                        (1 if ((i + rnd) % 2 == 0) else -1)
+                        if rng.random() < cfg.platinum_prob
+                        else 0
+                    )
+
+        obs_all = torch.from_numpy(np.concatenate(obs_buf, axis=0)).to(dev)
+        grid_all = (
+            torch.from_numpy(np.concatenate(grid_buf, axis=0)).to(dev, dtype=torch.long)
+            if grid_buf
+            else None
+        )
+        masks_all = {k: torch.from_numpy(np.concatenate(mask_buf[k], axis=0)).to(dev) for k in MASK_KEYS}
+        at_all = torch.from_numpy(np.concatenate(at_buf, axis=0)).to(dev)
+        a0_all = torch.from_numpy(np.concatenate(a0_buf, axis=0)).to(dev)
+        a1_all = torch.from_numpy(np.concatenate(a1_buf, axis=0)).to(dev)
+
+        n = int(obs_all.shape[0])
+        total_samples += n
+        mb = min(cfg.batch_size, n)
+        student.train()
+        loss_sum = 0.0
+        ent_sum = 0.0
+        vloss_sum = 0.0
+        batches = 0
+
+        for _ep in range(cfg.epochs_per_round):
+            perm = torch.randperm(n, device=dev)
+            for start in range(0, n, mb):
+                idx = perm[start : start + mb]
+                mb_masks = {k: v[idx] for k, v in masks_all.items()}
+                mb_grid = grid_all[idx] if grid_all is not None else None
+                with amp_ctx:
+                    loss, stats = student.soft_teacher_distillation_loss(
+                        teacher=teacher,
+                        obs=obs_all[idx],
+                        masks=mb_masks,
+                        atype=at_all[idx],
+                        arg0=a0_all[idx],
+                        arg1=a1_all[idx],
+                        temperature=cfg.teacher_temp,
+                        value_coef=cfg.value_coef,
+                        sub_nll_coef=cfg.sub_nll_coef,
+                        unit_id_grid=mb_grid,
+                    )
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite soft distillation loss at round {rnd}: {loss.item()}")
+                opt.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), cfg.max_grad_norm)
+                opt.step()
+                loss_sum += float(stats["loss"])
+                ent_sum += float(stats["entropy"])
+                vloss_sum += float(stats["v_loss"])
+                batches += 1
+
+        mean_ent = ent_sum / max(1, batches)
+        rec = {
+            "round": rnd,
+            "samples": n,
+            "loss": loss_sum / max(1, batches),
+            "v_loss": vloss_sum / max(1, batches),
+            "entropy": mean_ent,
+        }
+        round_logs.append(rec)
+        print(
+            f"[soft-distill] round={rnd}/{cfg.rounds} samples={n} "
+            f"loss={rec['loss']:.4f} v_loss={rec['v_loss']:.4f} ent={mean_ent:.3f}",
+            flush=True,
+        )
+        if cfg.min_entropy > 0.0 and mean_ent <= cfg.min_entropy:
+            stopped_early_entropy = True
+            break
+
+    summary = {
+        "teacher_ckpt": cfg.teacher_ckpt,
+        "student_arch": cfg.student_arch,
+        "total_samples": total_samples,
+        "rounds_completed": len(round_logs),
+        "stopped_early_entropy": stopped_early_entropy,
+        "round_logs": round_logs,
+        "elapsed_secs": float(time.perf_counter() - t0),
+    }
+    if cfg.out_ckpt:
+        save_checkpoint(cfg.out_ckpt, student, extra={"soft_distill": summary})
+    return student, summary

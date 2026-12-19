@@ -1,8 +1,9 @@
-"""Factored masked Residual-MLP + 2D Spatial Board Actor-Critic for unified 1v1 and 2v2 Legion TD 2."""
+"""Factored masked Residual-MLP + 2D Spatial Board Actor-Critic (v1 & v2) for unified 1v1 and 2v2 Legion TD 2."""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import math
 from pathlib import Path
 from typing import Any
 
@@ -115,6 +116,130 @@ class _SpatialBoardEncoder(nn.Module):
         return spatial_global, cell_feats
 
 
+class _SpatialBoardEncoderV2(nn.Module):
+    """Per-lane shared 2D ResNet + learned Unit-ID embeddings + cross-lane attention fusion.
+
+    Runs a shared 4-block ResNet independently over each lane `(self, ally, enemy1, enemy2)`
+    so `self` cell features have zero cross-lane tile contamination and a full 14x9 receptive field.
+    """
+
+    def __init__(self, cfg: "PolicyConfig") -> None:
+        super().__init__()
+        self.rows = 14
+        self.cols = 9
+        self.cells = self.rows * self.cols
+        assert cfg.grid_cells == self.cells, f"expected 126 cells, got {cfg.grid_cells}"
+
+        self.num_fighters = cfg.num_fighters
+        self.self_off = cfg.self_grid_offset
+        self.ally_off = cfg.ally_grid_offset
+        self.e1_off = cfg.enemy1_grid_offset
+        self.e2_off = cfg.enemy2_grid_offset
+
+        # Exact fighter identity embedding (0 = empty cell padding).
+        self.unit_emb = nn.Embedding(cfg.num_fighters + 1, cfg.unit_emb_dim, padding_idx=0)
+        nn.init.normal_(self.unit_emb.weight, std=0.05)
+        with torch.no_grad():
+            self.unit_emb.weight[0].zero_()
+
+        # Aligned per-lane continuous channels: (present, value, upgraded_this_wave, has_buffs) + unit_emb.
+        in_ch = 4 + cfg.unit_emb_dim
+        c = cfg.spatial_channels
+        self.stem = nn.Conv2d(in_ch, c, kernel_size=3, padding=1)
+        nn.init.orthogonal_(self.stem.weight, gain=2**0.5)
+        nn.init.zeros_(self.stem.bias)
+        self.blocks = nn.ModuleList([_SpatialResBlock(c) for _ in range(cfg.spatial_blocks)])
+        groups = min(8, c)
+        while c % groups != 0 and groups > 1:
+            groups -= 1
+        self.out_norm = nn.GroupNorm(groups, c)
+
+        # Cross-lane token fusion (4 lane tokens: self, ally, enemy1, enemy2).
+        raw_tok = min(256, max(64, cfg.hidden_dim // 2))
+        d_tok = max(32, (raw_tok // 4) * 4)
+        self.d_tok = d_tok
+        self.lane_in = _ortho_linear(2 * c, d_tok, std=1.0)
+        self.lane_pos_emb = nn.Parameter(torch.zeros(1, 4, d_tok))
+        nn.init.normal_(self.lane_pos_emb, std=0.02)
+
+        self.attn_norm = nn.LayerNorm(d_tok)
+        self.cross_attn = nn.MultiheadAttention(d_tok, num_heads=4, batch_first=True)
+        self.ffn_norm = nn.LayerNorm(d_tok)
+        self.ffn = nn.Sequential(
+            _ortho_linear(d_tok, 2 * d_tok),
+            nn.SiLU(),
+            _ortho_linear(2 * d_tok, d_tok, std=0.5),
+        )
+        self.fusion_norm = nn.LayerNorm(d_tok)
+        self.global_proj = _ortho_linear(4 * d_tok, cfg.hidden_dim, std=0.5)
+
+    def _extract_lane_raw(self, obs: torch.Tensor, offset: int, ch: int) -> torch.Tensor:
+        bsz = obs.shape[0]
+        raw = obs[:, offset : offset + self.cells * ch]
+        return raw.view(bsz, self.rows, self.cols, ch)
+
+    def _build_lane_inputs(
+        self, obs: torch.Tensor, unit_id_grid: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz = obs.shape[0]
+        s_raw = self._extract_lane_raw(obs, self.self_off, 5)
+        a_raw = self._extract_lane_raw(obs, self.ally_off, 4)
+        e1_raw = self._extract_lane_raw(obs, self.e1_off, 3)
+        e2_raw = self._extract_lane_raw(obs, self.e2_off, 3)
+
+        zeros1 = torch.zeros((bsz, self.rows, self.cols, 1), device=obs.device, dtype=obs.dtype)
+        zeros2 = torch.zeros((bsz, self.rows, self.cols, 2), device=obs.device, dtype=obs.dtype)
+
+        s_cont = s_raw[..., :4]
+        a_cont = torch.cat([a_raw[..., :3], zeros1], dim=-1)
+        e1_cont = torch.cat([e1_raw[..., :2], zeros2], dim=-1)
+        e2_cont = torch.cat([e2_raw[..., :2], zeros2], dim=-1)
+        # (B, 4, 14, 9, 4)
+        cont = torch.stack([s_cont, a_cont, e1_cont, e2_cont], dim=1)
+
+        if unit_id_grid is not None:
+            uid = unit_id_grid.to(device=obs.device, dtype=torch.long).clamp(0, self.num_fighters)
+        else:
+            # Exact recovery fallback when called without explicit integer unit_id_grid (e.g. legacy .npz).
+            uid_norm = torch.stack(
+                [s_raw[..., 4], a_raw[..., 3], e1_raw[..., 2], e2_raw[..., 2]], dim=1
+            )
+            uid = torch.round(uid_norm.float() * float(self.num_fighters)).long().clamp(0, self.num_fighters)
+        return cont, uid
+
+    def forward(
+        self, obs: torch.Tensor, unit_id_grid: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        bsz = obs.shape[0]
+        cont, uid = self._build_lane_inputs(obs, unit_id_grid)  # (B, 4, 14, 9, 4), (B, 4, 14, 9)
+        uemb = self.unit_emb(uid).to(dtype=cont.dtype)  # (B, 4, 14, 9, D_emb)
+        x = torch.cat([cont, uemb], dim=-1)  # (B, 4, 14, 9, 4 + D_emb)
+        x = x.permute(0, 1, 4, 2, 3).reshape(bsz * 4, -1, self.rows, self.cols)
+
+        feat = self.stem(x)
+        for blk in self.blocks:
+            feat = blk(feat)
+        feat = F.silu(self.out_norm(feat))  # (B*4, C, 14, 9)
+        feat = feat.view(bsz, 4, -1, self.rows, self.cols)
+
+        # Pure self-lane cell features for Build placement logits (no cross-lane contamination).
+        self_feat = feat[:, 0]  # (B, C, 14, 9)
+        cell_feats = self_feat.permute(0, 2, 3, 1).reshape(bsz, self.cells, -1)
+
+        # Pool each lane independently -> 4 lane tokens -> cross-lane attention fusion.
+        avg_pool = feat.mean(dim=(3, 4))  # (B, 4, C)
+        max_pool = feat.amax(dim=(3, 4))  # (B, 4, C)
+        tokens = self.lane_in(torch.cat([avg_pool, max_pool], dim=-1)) + self.lane_pos_emb
+        normed = self.attn_norm(tokens)
+        attn_out, _ = self.cross_attn(normed, normed, normed, need_weights=False)
+        tokens = tokens + attn_out
+        tokens = tokens + self.ffn(self.ffn_norm(tokens))
+        tokens = F.silu(self.fusion_norm(tokens))
+
+        spatial_global = self.global_proj(tokens.reshape(bsz, 4 * self.d_tok))
+        return spatial_global, cell_feats
+
+
 @dataclass
 class PolicyConfig:
     obs_dim: int
@@ -135,6 +260,14 @@ class PolicyConfig:
     ally_grid_offset: int = 0
     enemy1_grid_offset: int = 0
     enemy2_grid_offset: int = 0
+    arch_version: str = "v1"
+    unit_emb_dim: int = 32
+    spatial_blocks: int = 4
+    value_bins: int = 1
+    value_min: float = -1.0
+    value_max: float = 1.0
+    hl_gauss_sigma_ratio: float = 0.75
+    aux_leak_head: bool = False
 
     @classmethod
     def from_bridge(
@@ -144,6 +277,14 @@ class PolicyConfig:
         num_blocks: int = 2,
         use_spatial: bool = True,
         spatial_channels: int = 48,
+        arch_version: str = "v1",
+        unit_emb_dim: int = 32,
+        spatial_blocks: int = 4,
+        value_bins: int = 1,
+        value_min: float = -1.0,
+        value_max: float = 1.0,
+        hl_gauss_sigma_ratio: float = 0.75,
+        aux_leak_head: bool = False,
     ) -> "PolicyConfig":
         info = bridge.vocab_info()
         layout = bridge.obs_layout()
@@ -171,6 +312,40 @@ class PolicyConfig:
             ally_grid_offset=int(layout["enemy_1_offset"]) - grid_cells * 4,
             enemy1_grid_offset=int(layout["enemy_1_offset"]) + enemy_prefix,
             enemy2_grid_offset=int(layout["enemy_2_offset"]) + enemy_prefix,
+            arch_version=arch_version,
+            unit_emb_dim=unit_emb_dim,
+            spatial_blocks=spatial_blocks,
+            value_bins=value_bins,
+            value_min=value_min,
+            value_max=value_max,
+            hl_gauss_sigma_ratio=hl_gauss_sigma_ratio,
+            aux_leak_head=aux_leak_head,
+        )
+
+    @classmethod
+    def v2_from_bridge(
+        cls,
+        bridge: Any,
+        hidden_dim: int = 640,
+        num_blocks: int = 5,
+        spatial_channels: int = 112,
+        spatial_blocks: int = 4,
+        unit_emb_dim: int = 32,
+        value_bins: int = 51,
+        aux_leak_head: bool = False,
+    ) -> "PolicyConfig":
+        """Factory for the v2 ~9.3M per-lane spatial + unit-ID + HL-Gauss architecture."""
+        return cls.from_bridge(
+            bridge,
+            hidden_dim=hidden_dim,
+            num_blocks=num_blocks,
+            use_spatial=True,
+            spatial_channels=spatial_channels,
+            arch_version="v2",
+            unit_emb_dim=unit_emb_dim,
+            spatial_blocks=spatial_blocks,
+            value_bins=value_bins,
+            aux_leak_head=aux_leak_head,
         )
 
 
@@ -259,8 +434,17 @@ def masks_np_to_torch(state_dict: dict[str, np.ndarray], device: torch.device) -
     return {k: torch.as_tensor(state_dict[k], device=device, dtype=torch.bool) for k in keys}
 
 
+def grid_np_to_torch(state_dict: dict[str, Any], device: torch.device) -> torch.Tensor | None:
+    raw = state_dict.get("unit_id_grid")
+    if raw is None:
+        return None
+    if isinstance(raw, torch.Tensor):
+        return raw.to(device=device, dtype=torch.long)
+    return torch.as_tensor(raw, device=device, dtype=torch.long)
+
+
 class Ltd2ActorCritic(nn.Module):
-    """Unified 1v1/2v2 Spatial + Residual-MLP Actor-Critic with exact factored action masking."""
+    """Unified 1v1/2v2 Spatial + Residual-MLP Actor-Critic (v1 & v2) with exact factored action masking."""
 
     def __init__(self, cfg: PolicyConfig) -> None:
         super().__init__()
@@ -275,7 +459,10 @@ class Ltd2ActorCritic(nn.Module):
         self.final_norm = nn.LayerNorm(h)
 
         if cfg.use_spatial:
-            self.spatial_encoder: _SpatialBoardEncoder | None = _SpatialBoardEncoder(cfg)
+            if cfg.arch_version == "v2":
+                self.spatial_encoder: nn.Module | None = _SpatialBoardEncoderV2(cfg)
+            else:
+                self.spatial_encoder = _SpatialBoardEncoder(cfg)
             self.cell_query: nn.Linear | None = _ortho_linear(h, cfg.spatial_channels, std=0.5)
         else:
             self.spatial_encoder = None
@@ -300,26 +487,76 @@ class Ltd2ActorCritic(nn.Module):
         self.spell_head = _ortho_linear(h, cfg.num_spells, std=0.01)
         self.reroll_head = _ortho_linear(h, 2, std=0.01)
 
-        # Critic value head V(s).
+        # Critic value head V(s): scalar MSE when value_bins == 1 (v1), HL-Gauss distributional when > 1 (v2).
+        v_out = max(1, int(cfg.value_bins))
         self.value_head = nn.Sequential(
             _ortho_linear(h, h // 2),
             nn.SiLU(),
-            _ortho_linear(h // 2, 1, std=1.0),
+            _ortho_linear(h // 2, v_out, std=0.1 if v_out > 1 else 1.0),
         )
+        if v_out > 1:
+            centers = torch.linspace(cfg.value_min, cfg.value_max, v_out, dtype=torch.float32)
+            bin_width = float(cfg.value_max - cfg.value_min) / float(v_out - 1)
+            edges = torch.linspace(
+                cfg.value_min - 0.5 * bin_width,
+                cfg.value_max + 0.5 * bin_width,
+                v_out + 1,
+                dtype=torch.float32,
+            )
+            self.register_buffer("value_bin_centers", centers, persistent=False)
+            self.register_buffer("value_bin_edges", edges, persistent=False)
+            self._hl_gauss_sigma = float(cfg.hl_gauss_sigma_ratio) * bin_width
+        else:
+            self._hl_gauss_sigma = 0.0
 
-    def encode_with_spatial(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+        # Optional training-only auxiliary head predicting (own_leak_frac, enemy_leak_frac).
+        if cfg.aux_leak_head:
+            self.aux_leak_head: nn.Module | None = nn.Sequential(
+                _ortho_linear(h, max(32, h // 4)),
+                nn.SiLU(),
+                _ortho_linear(max(32, h // 4), 2, std=0.1),
+            )
+        else:
+            self.aux_leak_head = None
+
+    def value_logits_to_scalar(self, v_raw: torch.Tensor) -> torch.Tensor:
+        if self.cfg.value_bins > 1:
+            probs = F.softmax(v_raw.float(), dim=-1)
+            return (probs * self.value_bin_centers).sum(dim=-1)
+        return v_raw.squeeze(-1).float()
+
+    def hl_gauss_target_probs(self, targets: torch.Tensor) -> torch.Tensor:
+        y = targets.float().clamp(self.cfg.value_min, self.cfg.value_max)
+        denom = self._hl_gauss_sigma * math.sqrt(2.0)
+        cdf = 0.5 * (1.0 + torch.erf((self.value_bin_edges.unsqueeze(0) - y.unsqueeze(-1)) / denom))
+        probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
+        return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+
+    def compute_value_loss(self, v_raw: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        if self.cfg.value_bins > 1:
+            target_probs = self.hl_gauss_target_probs(targets)
+            log_probs = F.log_softmax(v_raw.float(), dim=-1)
+            return -(target_probs * log_probs).sum(dim=-1).mean()
+        return F.mse_loss(v_raw.squeeze(-1).float(), targets.float())
+
+    def encode_with_spatial(
+        self, obs: torch.Tensor, unit_id_grid: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         x = self.input_proj(obs)
         for blk in self.blocks:
             x = blk(x)
         h = F.silu(self.final_norm(x))
         if self.spatial_encoder is not None:
-            spatial_global, cell_feats = self.spatial_encoder(obs)
+            if isinstance(self.spatial_encoder, _SpatialBoardEncoderV2):
+                spatial_global, cell_feats = self.spatial_encoder(obs, unit_id_grid=unit_id_grid)
+            else:
+                spatial_global, cell_feats = self.spatial_encoder(obs)
             h = h + spatial_global
             return h, cell_feats
         return h, None
 
-    def encode(self, obs: torch.Tensor) -> torch.Tensor:
-        h, _ = self.encode_with_spatial(obs)
+    def encode(self, obs: torch.Tensor, unit_id_grid: torch.Tensor | None = None) -> torch.Tensor:
+        h, _ = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid)
         return h
 
     def _build_cell_logits(
@@ -332,8 +569,9 @@ class Ltd2ActorCritic(nn.Module):
             logits = logits.float() + torch.einsum("bnc,bc->bn", cell_feats.float(), q.float()) * scale
         return logits
 
-    def value(self, obs: torch.Tensor) -> torch.Tensor:
-        return self.value_head(self.encode(obs)).squeeze(-1).float()
+    def value(self, obs: torch.Tensor, unit_id_grid: torch.Tensor | None = None) -> torch.Tensor:
+        v_raw = self.value_head(self.encode(obs, unit_id_grid=unit_id_grid))
+        return self.value_logits_to_scalar(v_raw)
 
     @torch.no_grad()
     def act(
@@ -343,10 +581,11 @@ class Ltd2ActorCritic(nn.Module):
         deterministic: bool = False,
         need_entropy: bool = True,
         temperature: float = 1.0,
+        unit_id_grid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Samples a guaranteed-legal factored action `(atype, arg0, arg1, log_prob, entropy, value)`."""
-        h, cell_feats = self.encode_with_spatial(obs)
-        value = self.value_head(h).squeeze(-1).float()
+        h, cell_feats = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid)
+        value = self.value_logits_to_scalar(self.value_head(h))
         bsz = obs.shape[0]
         device = obs.device
 
@@ -517,7 +756,7 @@ class Ltd2ActorCritic(nn.Module):
 
         return atype, arg0, arg1, total_lp, total_ent, value
 
-    def evaluate_actions(
+    def evaluate_actions_rich(
         self,
         obs: torch.Tensor,
         masks: dict[str, torch.Tensor],
@@ -525,16 +764,20 @@ class Ltd2ActorCritic(nn.Module):
         arg0: torch.Tensor,
         arg1: torch.Tensor,
         temperature: float = 1.0,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Evaluates `(log_prob, entropy, value)` for a batch of actions."""
-        h, cell_feats = self.encode_with_spatial(obs)
-        value = self.value_head(h).squeeze(-1).float()
+        unit_id_grid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+        """Evaluates `(log_prob, entropy, value, value_raw, aux_leak_logits, at_logits)` in a single pass."""
+        h, cell_feats = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid)
+        v_raw = self.value_head(h)
+        value = self.value_logits_to_scalar(v_raw)
+        aux_leak = self.aux_leak_head(h).float() if self.aux_leak_head is not None else None
         bsz = obs.shape[0]
         device = obs.device
 
         all_true = torch.ones(bsz, dtype=torch.bool, device=device)
+        at_logits = self.action_type_head(h)
         total_lp, total_ent, _ = _eval_head(
-            self.action_type_head(h), masks["action_types"], atype, all_true, temperature=temperature
+            at_logits, masks["action_types"], atype, all_true, temperature=temperature
         )
 
         counts = torch.bincount(atype, minlength=self.cfg.num_action_types).cpu().tolist()
@@ -683,6 +926,28 @@ class Ltd2ActorCritic(nn.Module):
                 total_lp = total_lp.index_add(0, idx, lp_k)
                 total_ent = total_ent.index_add(0, idx, ent_k)
 
+        return total_lp, total_ent, value, v_raw, aux_leak, at_logits
+
+    def evaluate_actions(
+        self,
+        obs: torch.Tensor,
+        masks: dict[str, torch.Tensor],
+        atype: torch.Tensor,
+        arg0: torch.Tensor,
+        arg1: torch.Tensor,
+        temperature: float = 1.0,
+        unit_id_grid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Evaluates `(log_prob, entropy, value)` for a batch of actions."""
+        total_lp, total_ent, value, _, _, _ = self.evaluate_actions_rich(
+            obs,
+            masks,
+            atype,
+            arg0,
+            arg1,
+            temperature=temperature,
+            unit_id_grid=unit_id_grid,
+        )
         return total_lp, total_ent, value
 
     def masked_distillation_loss(
@@ -695,9 +960,12 @@ class Ltd2ActorCritic(nn.Module):
         weights: torch.Tensor | None = None,
         value_target: torch.Tensor | None = None,
         value_coef: float = 0.25,
+        unit_id_grid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Computes weighted forward-KL distillation NLL over masked factored targets."""
-        lp, ent, val = self.evaluate_actions(obs, masks, atype, arg0, arg1)
+        """Computes weighted forward-KL distillation NLL over masked factored targets + critic loss."""
+        lp, ent, _val, v_raw, _, _ = self.evaluate_actions_rich(
+            obs, masks, atype, arg0, arg1, unit_id_grid=unit_id_grid
+        )
         if weights is not None:
             w = weights.float().clamp_min(0.0)
             nll = -(lp * w).sum() / w.sum().clamp_min(1e-8)
@@ -706,13 +974,70 @@ class Ltd2ActorCritic(nn.Module):
         loss = nll
         v_loss_val = 0.0
         if value_target is not None and value_coef > 0.0:
-            v_loss = F.mse_loss(val, value_target.float())
+            v_loss = self.compute_value_loss(v_raw, value_target)
             loss = loss + value_coef * v_loss
             v_loss_val = float(v_loss.item())
         return loss, {
             "loss": float(loss.item()),
             "nll": float(nll.item()),
             "v_loss": v_loss_val,
+            "entropy": float(ent.mean().item()),
+        }
+
+    def soft_teacher_distillation_loss(
+        self,
+        teacher: "Ltd2ActorCritic",
+        obs: torch.Tensor,
+        masks: dict[str, torch.Tensor],
+        atype: torch.Tensor,
+        arg0: torch.Tensor,
+        arg1: torch.Tensor,
+        temperature: float = 1.75,
+        value_target: torch.Tensor | None = None,
+        value_coef: float = 0.5,
+        sub_nll_coef: float = 0.5,
+        unit_id_grid: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Soft warm-start distillation from a teacher at elevated temperature `T` (prevents sharp habit lock-in).
+
+        Matches masked teacher action-type soft probabilities `softmax(logits_T / T)` via forward KL,
+        plus gentle temperature-scaled NLL on sampled teacher actions and HL-Gauss/MSE critic matching.
+        """
+        with torch.no_grad():
+            t_h = teacher.encode(obs, unit_id_grid=unit_id_grid)
+            t_at_logits, has_v = _safe_masked_logits(
+                teacher.action_type_head(t_h), masks["action_types"], temperature=temperature
+            )
+            t_at_probs = F.softmax(t_at_logits, dim=-1)
+            t_val = (
+                value_target.float()
+                if value_target is not None
+                else teacher.value_logits_to_scalar(teacher.value_head(t_h))
+            )
+
+        lp, ent, _val, v_raw, _, s_at_raw = self.evaluate_actions_rich(
+            obs,
+            masks,
+            atype,
+            arg0,
+            arg1,
+            temperature=1.0,
+            unit_id_grid=unit_id_grid,
+        )
+        s_at_logits, _ = _safe_masked_logits(s_at_raw, masks["action_types"], temperature=1.0)
+        s_at_lp = F.log_softmax(s_at_logits, dim=-1)
+        soft_at_ce = -(t_at_probs * s_at_lp).sum(dim=-1)
+        soft_at_ce = torch.where(has_v, soft_at_ce, torch.zeros_like(soft_at_ce)).mean()
+
+        # Sub-head + joint action NLL on teacher's temperature-sampled actions.
+        joint_nll = -lp.mean()
+        v_loss = self.compute_value_loss(v_raw, t_val) if value_coef > 0.0 else torch.zeros_like(soft_at_ce)
+        loss = soft_at_ce + sub_nll_coef * joint_nll + value_coef * v_loss
+        return loss, {
+            "loss": float(loss.item()),
+            "soft_at_ce": float(soft_at_ce.item()),
+            "joint_nll": float(joint_nll.item()),
+            "v_loss": float(v_loss.item()),
             "entropy": float(ent.mean().item()),
         }
 
@@ -724,10 +1049,11 @@ class Ltd2ActorCritic(nn.Module):
         arg1: torch.Tensor,
         value_target: torch.Tensor,
         value_coef: float = 0.5,
+        unit_id_grid: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
-        """Unmasked supervised cross-entropy across active heads + value MSE for BC pretraining."""
-        h, cell_feats = self.encode_with_spatial(obs)
-        val_pred = self.value_head(h).squeeze(-1).float()
+        """Unmasked supervised cross-entropy across active heads + critic loss for BC pretraining."""
+        h, cell_feats = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid)
+        v_raw = self.value_head(h)
 
         ce_type = F.cross_entropy(self.action_type_head(h).float(), atype)
         total_sub_ce = torch.zeros_like(ce_type)
@@ -757,7 +1083,7 @@ class Ltd2ActorCritic(nn.Module):
         _add_ce(self.spell_head(h), arg0, atype == ActionType.CHOOSE_SPELL)
 
         sub_loss = total_sub_ce / max(1, total_sub_cnt)
-        v_loss = F.mse_loss(val_pred, value_target)
+        v_loss = self.compute_value_loss(v_raw, value_target)
         loss = ce_type + sub_loss + value_coef * v_loss
         with torch.no_grad():
             acc = (self.action_type_head(h).argmax(dim=-1) == atype).float().mean().item()
@@ -770,16 +1096,22 @@ class Ltd2ActorCritic(nn.Module):
         }
 
     def kl_action_type_to(
-        self, ref_model: "Ltd2ActorCritic", obs: torch.Tensor, masks: dict[str, torch.Tensor]
+        self,
+        ref_model: "Ltd2ActorCritic",
+        obs: torch.Tensor,
+        masks: dict[str, torch.Tensor],
+        unit_id_grid: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Computes mean masked KL(pi || ref_pi) on the action-type distribution."""
         with torch.no_grad():
             ref_logits, has_v = _safe_masked_logits(
-                ref_model.action_type_head(ref_model.encode(obs)), masks["action_types"]
+                ref_model.action_type_head(ref_model.encode(obs, unit_id_grid=unit_id_grid)),
+                masks["action_types"],
             )
             ref_lp = F.log_softmax(ref_logits, dim=-1)
         cur_logits, _ = _safe_masked_logits(
-            self.action_type_head(self.encode(obs)), masks["action_types"]
+            self.action_type_head(self.encode(obs, unit_id_grid=unit_id_grid)),
+            masks["action_types"],
         )
         cur_lp = F.log_softmax(cur_logits, dim=-1)
         cur_p = cur_lp.exp()
