@@ -1494,6 +1494,61 @@ class Ltd2ActorCritic(nn.Module):
             "entropy": float(ent.mean().item()),
         }
 
+    def soft_label_distillation_loss(
+        self,
+        obs: torch.Tensor,
+        masks: dict[str, torch.Tensor],
+        atype: torch.Tensor,
+        arg0: torch.Tensor,
+        arg1: torch.Tensor,
+        label_smoothing: float = 0.10,
+        value_target: torch.Tensor | None = None,
+        value_valid: torch.Tensor | None = None,
+        value_coef: float = 0.25,
+        sub_nll_coef: float = 0.5,
+        unit_id_grid: torch.Tensor | None = None,
+        extras: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, dict[str, float]]:
+        """Soft warm-start distillation from hard actions (e.g. PlatinumBot) with masked label smoothing."""
+        lp, ent, _val, v_raw, _, s_at_raw = self.evaluate_actions_rich(
+            obs,
+            masks,
+            atype,
+            arg0,
+            arg1,
+            temperature=1.0,
+            unit_id_grid=unit_id_grid,
+            extras=extras,
+        )
+        mask_at = masks["action_types"]
+        eps = float(max(0.0, min(0.5, label_smoothing)))
+        num_at = s_at_raw.shape[-1]
+        one_hot = F.one_hot(atype.clamp(0, num_at - 1), num_classes=num_at).float()
+        uniform_legal = mask_at.float() / mask_at.float().sum(dim=-1, keepdim=True).clamp_min(1.0)
+        smooth_at_probs = (1.0 - eps) * one_hot + eps * uniform_legal
+
+        s_at_logits, has_v = _safe_masked_logits(s_at_raw, mask_at, temperature=1.0)
+        soft_at_ce = -(smooth_at_probs * F.log_softmax(s_at_logits, dim=-1)).sum(dim=-1)
+        soft_at_ce = torch.where(has_v, soft_at_ce, torch.zeros_like(soft_at_ce)).mean()
+
+        joint_nll = -lp.mean()
+        v_loss = torch.zeros_like(soft_at_ce)
+        if value_target is not None and value_coef > 0.0:
+            if value_valid is not None:
+                if bool(value_valid.any()):
+                    v_loss = self.compute_value_loss(v_raw[value_valid], value_target[value_valid])
+            else:
+                v_loss = self.compute_value_loss(v_raw, value_target)
+
+        loss = soft_at_ce + sub_nll_coef * joint_nll + value_coef * v_loss
+        return loss, {
+            "loss": float(loss.item()),
+            "soft_at_ce": float(soft_at_ce.item()),
+            "joint_nll": float(joint_nll.item()),
+            "v_loss": float(v_loss.item()),
+            "entropy": float(ent.mean().item()),
+        }
+
     def bc_loss(
         self,
         obs: torch.Tensor,

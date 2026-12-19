@@ -958,6 +958,7 @@ class SoftDistillConfig:
     rounds: int = 8
     platinum_prob: float = 0.35
     teacher_temp: float = 1.75
+    label_smoothing: float = 0.10
     min_entropy: float = 1.0  # Stop early once student entropy hits floor (avoid sharp habit lock-in)
     epochs_per_round: int = 2
     batch_size: int = 256
@@ -1002,10 +1003,13 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
     torch.manual_seed(cfg.base_seed)
     rng = np.random.default_rng(cfg.base_seed)
 
-    teacher, _ = load_checkpoint(cfg.teacher_ckpt, device=dev)
-    teacher.eval()
-    for p in teacher.parameters():
-        p.requires_grad_(False)
+    is_platinum_teacher = cfg.teacher_ckpt.strip().lower() == "platinum"
+    teacher: Ltd2ActorCritic | None = None
+    if not is_platinum_teacher:
+        teacher, _ = load_checkpoint(cfg.teacher_ckpt, device=dev)
+        teacher.eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
 
     bridge = ltd2_env_rs.EnvBridge(cfg.map_dir)
     if cfg.student_arch == "v2":
@@ -1064,6 +1068,10 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
         at_buf: list[np.ndarray] = []
         a0_buf: list[np.ndarray] = []
         a1_buf: list[np.ndarray] = []
+        vt_buf: list[np.ndarray] = []
+        vv_buf: list[np.ndarray] = []
+        # Track buffered sample locations per env for terminal outcome backfilling (platinum mode).
+        pending_ep_steps: list[list[tuple[int, int, bool]]] = [[] for _ in range(cfg.num_envs)]
 
         for _step in range(cfg.rollout_steps):
             obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
@@ -1071,39 +1079,49 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
             masks_t = masks_np_to_torch(state, dev)
             slots = state["current_slots"]
 
-            with torch.inference_mode(), amp_ctx:
-                at_t, a0_t, a1_t, _, _, _ = teacher.act(
-                    obs_t,
-                    masks_t,
-                    deterministic=False,
-                    need_entropy=False,
-                    temperature=cfg.teacher_temp,
-                    extras=extras_t,
-                )
-            act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
-            at_np = act_cpu[:, 0].astype(np.uint8)
-            a0_np = act_cpu[:, 1].astype(np.int32)
-            a1_np = act_cpu[:, 2].astype(np.int32)
-
-            is_plat = np.zeros(cfg.num_envs, dtype=bool)
-            for i in range(cfg.num_envs):
-                ps = env_plat_side[i]
-                if ps == 0:
-                    continue
-                is_west = int(slots[i]) <= 4
-                if (ps == 1 and not is_west) or (ps == -1 and is_west):
-                    is_plat[i] = True
-
-            if is_plat.any():
+            if is_platinum_teacher:
                 p_at, p_a0, p_a1 = vec.platinum_actions()
-                p_idx = np.flatnonzero(is_plat)
-                at_np[p_idx] = p_at[p_idx]
-                a0_np[p_idx] = p_a0[p_idx]
-                a1_np[p_idx] = p_a1[p_idx]
+                at_np = np.asarray(p_at, dtype=np.uint8)
+                a0_np = np.asarray(p_a0, dtype=np.int32)
+                a1_np = np.asarray(p_a1, dtype=np.int32)
+                t_idx = np.arange(cfg.num_envs, dtype=np.int64)
+            else:
+                assert teacher is not None
+                with torch.inference_mode(), amp_ctx:
+                    at_t, a0_t, a1_t, _, _, _ = teacher.act(
+                        obs_t,
+                        masks_t,
+                        deterministic=False,
+                        need_entropy=False,
+                        temperature=cfg.teacher_temp,
+                        extras=extras_t,
+                    )
+                act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+                at_np = act_cpu[:, 0].astype(np.uint8)
+                a0_np = act_cpu[:, 1].astype(np.int32)
+                a1_np = act_cpu[:, 2].astype(np.int32)
 
-            # Keep teacher-turn transitions for soft distillation.
-            t_idx = np.flatnonzero(~is_plat)
+                is_plat = np.zeros(cfg.num_envs, dtype=bool)
+                for i in range(cfg.num_envs):
+                    ps = env_plat_side[i]
+                    if ps == 0:
+                        continue
+                    is_west = int(slots[i]) <= 4
+                    if (ps == 1 and not is_west) or (ps == -1 and is_west):
+                        is_plat[i] = True
+
+                if is_plat.any():
+                    p_at, p_a0, p_a1 = vec.platinum_actions()
+                    p_idx = np.flatnonzero(is_plat)
+                    at_np[p_idx] = p_at[p_idx]
+                    a0_np[p_idx] = p_a0[p_idx]
+                    a1_np[p_idx] = p_a1[p_idx]
+
+                # Keep teacher-turn transitions for soft distillation.
+                t_idx = np.flatnonzero(~is_plat)
+
             if len(t_idx) > 0:
+                chunk_idx = len(vt_buf)
                 obs_buf.append(state["obs"][t_idx])
                 for ek in V2_EXTRA_KEYS:
                     if ek in state:
@@ -1113,11 +1131,28 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                 at_buf.append(at_np[t_idx].astype(np.int64))
                 a0_buf.append(a0_np[t_idx].astype(np.int64))
                 a1_buf.append(a1_np[t_idx].astype(np.int64))
+                vt_buf.append(np.zeros(len(t_idx), dtype=np.float32))
+                vv_buf.append(np.zeros(len(t_idx), dtype=bool))
+                if is_platinum_teacher:
+                    for pos, ei in enumerate(t_idx):
+                        pending_ep_steps[int(ei)].append((chunk_idx, pos, int(slots[ei]) <= 4))
 
             state = vec.step_all(at_np, a0_np, a1_np)
             dones = state["dones"]
+            winners = state["winners"] if is_platinum_teacher else None
             for i in range(cfg.num_envs):
                 if bool(dones[i]):
+                    if is_platinum_teacher and winners is not None:
+                        w = int(winners[i])
+                        for c_idx, pos, is_west in pending_ep_steps[i]:
+                            if w == 0:
+                                vt_buf[c_idx][pos] = 0.0
+                            elif (w == 1) == is_west:
+                                vt_buf[c_idx][pos] = 1.0
+                            else:
+                                vt_buf[c_idx][pos] = -1.0
+                            vv_buf[c_idx][pos] = True
+                        pending_ep_steps[i].clear()
                     env_plat_side[i] = (
                         (1 if ((i + rnd) % 2 == 0) else -1)
                         if rng.random() < cfg.platinum_prob
@@ -1133,6 +1168,8 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
         at_all = torch.from_numpy(np.concatenate(at_buf, axis=0)).to(dev)
         a0_all = torch.from_numpy(np.concatenate(a0_buf, axis=0)).to(dev)
         a1_all = torch.from_numpy(np.concatenate(a1_buf, axis=0)).to(dev)
+        vt_all = torch.from_numpy(np.concatenate(vt_buf, axis=0)).to(dev)
+        vv_all = torch.from_numpy(np.concatenate(vv_buf, axis=0)).to(dev)
 
         n = int(obs_all.shape[0])
         total_samples += n
@@ -1150,18 +1187,34 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                 mb_masks = {k: v[idx] for k, v in masks_all.items()}
                 mb_extras = slice_v2_extras(extras_all, idx)
                 with amp_ctx:
-                    loss, stats = student.soft_teacher_distillation_loss(
-                        teacher=teacher,
-                        obs=obs_all[idx],
-                        masks=mb_masks,
-                        atype=at_all[idx],
-                        arg0=a0_all[idx],
-                        arg1=a1_all[idx],
-                        temperature=cfg.teacher_temp,
-                        value_coef=cfg.value_coef,
-                        sub_nll_coef=cfg.sub_nll_coef,
-                        extras=mb_extras,
-                    )
+                    if is_platinum_teacher:
+                        loss, stats = student.soft_label_distillation_loss(
+                            obs=obs_all[idx],
+                            masks=mb_masks,
+                            atype=at_all[idx],
+                            arg0=a0_all[idx],
+                            arg1=a1_all[idx],
+                            label_smoothing=cfg.label_smoothing,
+                            value_target=vt_all[idx],
+                            value_valid=vv_all[idx],
+                            value_coef=cfg.value_coef,
+                            sub_nll_coef=cfg.sub_nll_coef,
+                            extras=mb_extras,
+                        )
+                    else:
+                        assert teacher is not None
+                        loss, stats = student.soft_teacher_distillation_loss(
+                            teacher=teacher,
+                            obs=obs_all[idx],
+                            masks=mb_masks,
+                            atype=at_all[idx],
+                            arg0=a0_all[idx],
+                            arg1=a1_all[idx],
+                            temperature=cfg.teacher_temp,
+                            value_coef=cfg.value_coef,
+                            sub_nll_coef=cfg.sub_nll_coef,
+                            extras=mb_extras,
+                        )
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite soft distillation loss at round {rnd}: {loss.item()}")
                 opt.zero_grad(set_to_none=True)

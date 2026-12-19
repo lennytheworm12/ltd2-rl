@@ -15,7 +15,11 @@ from ltd2_rl.search_distill import SoftDistillConfig, run_soft_distillation
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--map", required=True, help="Path to extracted legiontd2_2v2 map dir")
-    p.add_argument("--teacher", required=True, help="Frozen teacher checkpoint (.pt), e.g. ppo_2v2_v1/checkpoints/best.pt")
+    p.add_argument(
+        "--teacher",
+        required=True,
+        help="Frozen teacher checkpoint (.pt), or 'platinum' for native PlatinumBot soft warm-start",
+    )
     p.add_argument("--out", required=True, help="Output warm-started v2 checkpoint (.pt)")
     p.add_argument("--mode", choices=["1v1", "2v2"], default="2v2")
     p.add_argument("--num-envs", type=int, default=32)
@@ -23,6 +27,7 @@ def main() -> None:
     p.add_argument("--rounds", type=int, default=8)
     p.add_argument("--platinum-prob", type=float, default=0.35)
     p.add_argument("--temp", type=float, default=1.75, help="Teacher distillation temperature (recommended 1.5-2.0)")
+    p.add_argument("--label-smoothing", type=float, default=0.10, help="Masked action-type label smoothing for --teacher platinum")
     p.add_argument("--min-entropy", type=float, default=1.0, help="Stop early once student entropy drops to this floor")
     p.add_argument("--epochs-per-round", type=int, default=2)
     p.add_argument("--batch-size", type=int, default=256)
@@ -59,6 +64,7 @@ def main() -> None:
         rounds=args.rounds,
         platinum_prob=args.platinum_prob,
         teacher_temp=args.temp,
+        label_smoothing=args.label_smoothing,
         min_entropy=args.min_entropy,
         epochs_per_round=args.epochs_per_round,
         batch_size=args.batch_size,

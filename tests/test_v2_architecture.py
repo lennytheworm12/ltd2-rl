@@ -472,3 +472,58 @@ def test_v2_plus_empty_wave1_safety_and_side_channel_sensitivity(tmp_path: Path)
     assert legacy_loaded.entity_encoder is None
     assert legacy_loaded.wave_history_encoder is None
     assert legacy_loaded.tower_query is None
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_platinum_soft_distill_smoke_and_label_smoothing(tmp_path: Path) -> None:
+    out_ckpt = tmp_path / "plat_v2.pt"
+    cfg = SoftDistillConfig(
+        map_dir=str(MAP_DIR),
+        teacher_ckpt="platinum",
+        out_ckpt=str(out_ckpt),
+        mode="2v2",
+        num_envs=2,
+        rollout_steps=16,
+        rounds=2,
+        epochs_per_round=1,
+        batch_size=32,
+        label_smoothing=0.10,
+        min_entropy=0.2,
+        hidden_dim=128,
+        num_blocks=1,
+        spatial_channels=32,
+        spatial_blocks=1,
+        entity_dim=64,
+        entity_layers=1,
+        entity_heads=2,
+        max_entities=32,
+        value_bins=11,
+        max_waves=6,
+        base_seed=404,
+        device="cpu",
+        num_threads=2,
+    )
+    _student, summary = run_soft_distillation(cfg)
+    assert out_ckpt.exists()
+    assert summary["teacher_ckpt"] == "platinum"
+    assert summary["rounds_completed"] >= 1
+    for rec in summary["round_logs"]:
+        assert np.isfinite(rec["loss"])
+        assert np.isfinite(rec["v_loss"])
+        assert rec["entropy"] > 0.0
+
+    reloaded, _meta = load_checkpoint(out_ckpt, device="cpu")
+    reloaded.eval()
+    vec = ltd2_env_rs.PyVecEnv(
+        str(MAP_DIR), mode="2v2", num_envs=2, base_seed=405, max_waves=6, num_threads=2
+    )
+    st = vec.reset_all()
+    obs_t = torch.as_tensor(st["obs"], dtype=torch.float32)
+    masks_t = masks_np_to_torch(st, torch.device("cpu"))
+    extras_t = v2_extras_np_to_torch(st, torch.device("cpu"))
+    with torch.inference_mode():
+        at, a0, a1, lp, _ent, val = reloaded.act(
+            obs_t, masks_t, deterministic=False, need_entropy=False, extras=extras_t
+        )
+    assert torch.isfinite(lp).all() and torch.isfinite(val).all()
+    validate_actions_against_masks(at.numpy(), a0.numpy(), a1.numpy(), st)

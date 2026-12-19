@@ -26,6 +26,8 @@ def main() -> None:
     p.add_argument("--unit-emb-dim", type=int, default=32)
     p.add_argument("--value-bins", type=int, default=None, help="1=scalar MSE (v1), 51=HL-Gauss (v2)")
     p.add_argument("--vf-coef", type=float, default=0.5, help="Critic loss weight (use 0.15-0.25 for 51-bin HL-Gauss)")
+    p.add_argument("--gamma", type=float, default=0.995, help="GAE discount factor (use 0.997-0.998 for long-horizon worker ROI)")
+    p.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda parameter")
     p.add_argument("--aux-leak-head", action="store_true", default=False)
     p.add_argument("--aux-leak-coef", type=float, default=0.0)
     p.add_argument("--no-entity-transformer", dest="use_entity_transformer", action="store_false", default=None)
@@ -110,6 +112,8 @@ def main() -> None:
         ent_coef=args.ent_coef,
         ent_coef_end=args.ent_coef_end,
         vf_coef=args.vf_coef,
+        gamma=args.gamma,
+        gae_lambda=args.gae_lambda,
         max_waves=args.max_waves,
         hidden_dim=hidden_dim,
         num_blocks=num_blocks,
