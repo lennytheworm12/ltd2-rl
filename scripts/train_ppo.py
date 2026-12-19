@@ -16,11 +16,23 @@ def main() -> None:
     p.add_argument("--rollout-steps", type=int, default=512)
     p.add_argument("--updates", type=int, default=100)
     p.add_argument("--max-waves", type=int, default=21)
-    p.add_argument("--hidden-dim", type=int, default=256)
-    p.add_argument("--num-blocks", type=int, default=2)
+    p.add_argument("--arch", choices=["v1", "v2"], default="v1", help="Model architecture version")
+    p.add_argument("--hidden-dim", type=int, default=None)
+    p.add_argument("--num-blocks", type=int, default=None)
     p.add_argument("--spatial", dest="use_spatial", action="store_true", default=True)
     p.add_argument("--no-spatial", dest="use_spatial", action="store_false")
-    p.add_argument("--spatial-channels", type=int, default=48)
+    p.add_argument("--spatial-channels", type=int, default=None)
+    p.add_argument("--spatial-blocks", type=int, default=4)
+    p.add_argument("--unit-emb-dim", type=int, default=32)
+    p.add_argument("--value-bins", type=int, default=None, help="1=scalar MSE (v1), 51=HL-Gauss (v2)")
+    p.add_argument("--aux-leak-head", action="store_true", default=False)
+    p.add_argument("--aux-leak-coef", type=float, default=0.0)
+    p.add_argument(
+        "--league-ckpt",
+        action="append",
+        default=[],
+        help="Extra frozen sparring checkpoint(s) added to opponent league (repeatable)",
+    )
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=None)
     p.add_argument("--ent-coef", type=float, default=0.01)
@@ -73,6 +85,14 @@ def main() -> None:
     p.add_argument("--amp", dest="use_amp", action="store_true", default=False)
     args = p.parse_args()
 
+    is_v2 = args.arch == "v2"
+    hidden_dim = args.hidden_dim if args.hidden_dim is not None else (640 if is_v2 else 256)
+    num_blocks = args.num_blocks if args.num_blocks is not None else (5 if is_v2 else 2)
+    spatial_channels = (
+        args.spatial_channels if args.spatial_channels is not None else (112 if is_v2 else 48)
+    )
+    value_bins = args.value_bins if args.value_bins is not None else (51 if is_v2 else 1)
+
     cfg = PPOConfig(
         map_dir=args.map,
         mode=args.mode,
@@ -84,10 +104,17 @@ def main() -> None:
         ent_coef=args.ent_coef,
         ent_coef_end=args.ent_coef_end,
         max_waves=args.max_waves,
-        hidden_dim=args.hidden_dim,
-        num_blocks=args.num_blocks,
+        hidden_dim=hidden_dim,
+        num_blocks=num_blocks,
         use_spatial=args.use_spatial,
-        spatial_channels=args.spatial_channels,
+        spatial_channels=spatial_channels,
+        arch_version=args.arch,
+        unit_emb_dim=args.unit_emb_dim,
+        spatial_blocks=args.spatial_blocks,
+        value_bins=value_bins,
+        aux_leak_head=args.aux_leak_head,
+        aux_leak_coef=args.aux_leak_coef,
+        league_ckpts=tuple(args.league_ckpt),
         lr=args.lr,
         lr_end=args.lr_end,
         self_play_prob=args.self_play_prob,
