@@ -7,19 +7,24 @@ import torch
 import ltd2_env_rs
 from ltd2_rl.action_codec import validate_actions_against_masks
 from ltd2_rl.model import (
+    V2_EXTRA_KEYS,
     Ltd2ActorCritic,
     PolicyConfig,
     grid_np_to_torch,
     load_checkpoint,
     masks_np_to_torch,
     save_checkpoint,
+    v2_extras_np_to_torch,
 )
 from ltd2_rl.ppo import PPOConfig, evaluate_vs_model, evaluate_vs_platinum, train_ppo
 from ltd2_rl.search_distill import (
+    MASK_KEYS,
     SearchDistillConfig,
     SoftDistillConfig,
     generate_search_shards,
+    load_distill_shard,
     run_soft_distillation,
+    save_distill_shard,
     train_from_shards,
 )
 
@@ -61,7 +66,12 @@ def test_v2_architecture_param_count_isolation_hl_gauss_and_roundtrip(tmp_path: 
     full_cfg = PolicyConfig.v2_from_bridge(bridge)
     full_model = Ltd2ActorCritic(full_cfg)
     n_params = sum(p.numel() for p in full_model.parameters())
-    assert 8_000_000 <= n_params <= 12_000_000, f"expected 8-12M params, got {n_params:,}"
+    assert 10_000_000 <= n_params <= 13_500_000, f"expected 10-13.5M v2+ params, got {n_params:,}"
+    assert full_cfg.use_buff_grid is True
+    assert full_cfg.use_live_combat is True
+    assert full_cfg.use_wave_history is True
+    assert full_cfg.use_spatial_tower_head is True
+    assert full_cfg.use_entity_transformer is True
 
     # Verify HL-Gauss target distribution properties at endpoints and midpoint.
     y = torch.tensor([-1.0, 0.0, 1.0, 0.37], dtype=torch.float32)
@@ -93,26 +103,43 @@ def test_v2_architecture_param_count_isolation_hl_gauss_and_roundtrip(tmp_path: 
         st = vec.step_all(pat.astype(np.uint8), pa0, pa1)
 
     obs_t = torch.as_tensor(st["obs"], device=dev, dtype=torch.float32)
-    grid_t = grid_np_to_torch(st, dev)
+    extras_t = v2_extras_np_to_torch(st, dev)
+    grid_t = extras_t["unit_id_grid"]
     masks_t = masks_np_to_torch(st, dev)
 
     # Zero cross-lane contamination check: mutating ally/enemy lanes must not change self cell_feats.
     obs_pert = obs_t.clone()
     grid_pert = grid_t.clone()
+    bb_pert = extras_t["buff_bits"].clone()
+    bs_pert = extras_t["buff_stacks"].clone()
     obs_pert[:, cfg.ally_grid_offset : cfg.ally_grid_offset + 126 * 4] = 0.7
     obs_pert[:, cfg.enemy1_grid_offset : cfg.enemy1_grid_offset + 126 * 3] = 0.5
     grid_pert[:, 1:] = 5
+    bb_pert[:, 1:] = 7
+    bs_pert[:, 1:] = 4.0
     with torch.no_grad():
-        _, cf_orig = model.spatial_encoder(obs_t, unit_id_grid=grid_t)
-        _, cf_pert = model.spatial_encoder(obs_pert, unit_id_grid=grid_pert)
+        _, cf_orig = model.spatial_encoder(
+            obs_t,
+            unit_id_grid=grid_t,
+            buff_bits=extras_t["buff_bits"],
+            buff_stacks=extras_t["buff_stacks"],
+            live_combat=extras_t["live_combat"],
+        )
+        _, cf_pert = model.spatial_encoder(
+            obs_pert,
+            unit_id_grid=grid_pert,
+            buff_bits=bb_pert,
+            buff_stacks=bs_pert,
+            live_combat=extras_t["live_combat"],
+        )
     assert torch.allclose(cf_orig, cf_pert, atol=1e-5)
 
-    # Exact act <-> evaluate_actions parity.
+    # Exact act <-> evaluate_actions parity with full v2+ extras.
     with torch.no_grad():
-        at, a0, a1, lp, ent, val = model.act(obs_t, masks_t, deterministic=False, unit_id_grid=grid_t)
+        at, a0, a1, lp, ent, val = model.act(obs_t, masks_t, deterministic=False, extras=extras_t)
         validate_actions_against_masks(at.cpu().numpy(), a0.cpu().numpy(), a1.cpu().numpy(), st)
         lp_e, ent_e, val_e, v_raw, aux_leak, _ = model.evaluate_actions_rich(
-            obs_t, masks_t, at, a0, a1, unit_id_grid=grid_t
+            obs_t, masks_t, at, a0, a1, extras=extras_t
         )
     assert torch.allclose(lp, lp_e, atol=1e-4)
     assert torch.allclose(ent, ent_e, atol=1e-4)
@@ -127,8 +154,9 @@ def test_v2_architecture_param_count_isolation_hl_gauss_and_roundtrip(tmp_path: 
     assert loaded.cfg.arch_version == "v2"
     assert loaded.cfg.value_bins == 31
     assert loaded.cfg.aux_leak_head is True
+    assert loaded.cfg.use_entity_transformer is True
     with torch.no_grad():
-        val2 = loaded.value(obs_t, unit_id_grid=grid_t)
+        val2 = loaded.value(obs_t, extras=extras_t)
     assert torch.allclose(val, val2, atol=1e-5)
 
 
@@ -281,3 +309,166 @@ def test_v2_ppo_soft_distill_and_sharded_search_distill_smoke(tmp_path: Path) ->
     assert (tmp_path / "v2_from_shards.pt").exists()
     assert len(sh_sum["epoch_losses"]) == 2
     assert np.isfinite(sh_sum["epoch_losses"][-1])
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_v2_plus_empty_wave1_safety_and_side_channel_sensitivity(tmp_path: Path) -> None:
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg = PolicyConfig.v2_from_bridge(
+        bridge,
+        hidden_dim=128,
+        num_blocks=2,
+        spatial_channels=32,
+        spatial_blocks=2,
+        unit_emb_dim=16,
+        value_bins=21,
+        aux_leak_head=True,
+        entity_dim=64,
+        entity_layers=2,
+        entity_heads=4,
+        max_entities=32,
+    )
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = Ltd2ActorCritic(cfg).to(dev)
+
+    # 1. All-empty Wave 1 safety: zero grids, zero wave_history, zero live_combat, -1 tower_cells.
+    bsz = 3
+    obs_zero = torch.zeros((bsz, cfg.obs_dim), device=dev, dtype=torch.float32)
+    empty_extras = {
+        "unit_id_grid": torch.zeros((bsz, 4, 14, 9), device=dev, dtype=torch.long),
+        "buff_bits": torch.zeros((bsz, 4, 14, 9), device=dev, dtype=torch.long),
+        "buff_stacks": torch.zeros((bsz, 4, 14, 9), device=dev, dtype=torch.float32),
+        "wave_history": torch.zeros((bsz, 12, 16), device=dev, dtype=torch.float32),
+        "live_combat": torch.zeros((bsz, 4, 4), device=dev, dtype=torch.float32),
+        "tower_cells": torch.full((bsz, 64), -1, device=dev, dtype=torch.long),
+    }
+    vec = ltd2_env_rs.PyVecEnv(str(MAP_DIR), mode="2v2", num_envs=bsz, base_seed=11, max_waves=4, num_threads=2)
+    st0 = vec.reset_all()
+    masks0 = masks_np_to_torch(st0, dev)
+
+    # Exact zero output from wave_history_encoder and entity_encoder when all inputs are empty.
+    with torch.no_grad():
+        wh_out = model.wave_history_encoder(empty_extras["wave_history"], bsz, dev, torch.float32)
+        assert torch.equal(wh_out, torch.zeros_like(wh_out))
+
+    # Forward + backward (including bfloat16 autocast on CUDA) must produce zero NaNs.
+    model.train()
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(dev.type == "cuda")):
+        at, a0, a1, lp_a, ent_a, val_a = model.act(obs_zero, masks0, extras=empty_extras)
+        lp_e, ent_e, val_e, v_raw, aux_l, _ = model.evaluate_actions_rich(
+            obs_zero, masks0, at, a0, a1, extras=empty_extras
+        )
+        loss = -lp_e.mean() + 0.2 * model.compute_value_loss(v_raw, torch.zeros_like(val_e))
+        if aux_l is not None:
+            loss = loss + 0.1 * aux_l.pow(2).mean()
+    assert torch.isfinite(lp_a).all() and torch.isfinite(val_a).all()
+    assert torch.isfinite(loss)
+    model.zero_grad(set_to_none=True)
+    loss.backward()
+    for name, p in model.named_parameters():
+        if p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"non-finite grad in {name}"
+
+    # 2. Side-channel sensitivity checks (eval mode, identical obs, perturbing 1 channel at a time).
+    model.eval()
+    base_extras = {k: v.clone() for k, v in empty_extras.items()}
+    # Seed 2 self towers at distinct cells (10 and 80) so cell_feats differ spatially.
+    base_extras["unit_id_grid"][:, 0, 1, 1] = 5  # cell 10
+    base_extras["unit_id_grid"][:, 0, 8, 8] = 27  # cell 80
+    base_extras["tower_cells"][:, 0] = 10
+
+    with torch.no_grad():
+        h_base, cf_base = model.encode_with_spatial(obs_zero, extras=base_extras)
+
+        # (a) Adding an enemy tower changes encode() output (Entity Transformer + per-lane CNN).
+        ex_uid = {k: v.clone() for k, v in base_extras.items()}
+        ex_uid["unit_id_grid"][:, 2, 3, 4] = 42
+        h_uid = model.encode(obs_zero, extras=ex_uid)
+        assert not torch.allclose(h_base, h_uid, atol=1e-6)
+
+        # (b) Perturbing buff_bits / buff_stacks changes encode() output.
+        ex_buff = {k: v.clone() for k, v in base_extras.items()}
+        ex_buff["buff_bits"][:, 0, 1, 1] = 0b0000_0101
+        ex_buff["buff_stacks"][:, 0, 1, 1] = 3.0
+        h_buff = model.encode(obs_zero, extras=ex_buff)
+        assert not torch.allclose(h_base, h_buff, atol=1e-6)
+
+        # (c) Perturbing live_combat changes encode() output.
+        ex_lc = {k: v.clone() for k, v in base_extras.items()}
+        ex_lc["live_combat"][:, 0] = torch.tensor([0.75, 0.20, 0.80, 0.15], device=dev)
+        h_lc = model.encode(obs_zero, extras=ex_lc)
+        assert not torch.allclose(h_base, h_lc, atol=1e-6)
+
+        # (d) Perturbing wave_history (4-wave opp_no_send_streak with valid flag 1.0) changes encode().
+        ex_wh = {k: v.clone() for k, v in base_extras.items()}
+        ex_wh["wave_history"][:, -1, 0] = 5.0 / 21.0
+        ex_wh["wave_history"][:, -1, 13] = 4.0 / 6.0  # opp_no_send_streak
+        ex_wh["wave_history"][:, -1, 15] = 1.0  # valid row flag
+        h_wh = model.encode(obs_zero, extras=ex_wh)
+        assert not torch.allclose(h_base, h_wh, atol=1e-6)
+
+        # (e) Moving tower slot 0 from cell 10 to cell 80 changes tower_slot and upgrade_target logits!
+        tc_a = base_extras["tower_cells"].clone()
+        tc_b = base_extras["tower_cells"].clone()
+        tc_b[:, 0] = 80
+        ts_a = model._tower_slot_logits(h_base, cf_base, tc_a)
+        ts_b = model._tower_slot_logits(h_base, cf_base, tc_b)
+        assert not torch.allclose(ts_a[:, 0], ts_b[:, 0], atol=1e-6)
+
+        slot0 = torch.zeros(bsz, device=dev, dtype=torch.long)
+        hu_a = model._tower_cond_hidden(h_base, slot0, cf_base, tc_a)
+        hu_b = model._tower_cond_hidden(h_base, slot0, cf_base, tc_b)
+        upg_a = model.upgrade_target_head(hu_a)
+        upg_b = model.upgrade_target_head(hu_b)
+        assert not torch.allclose(upg_a, upg_b, atol=1e-6)
+
+    # 3. Shard round-trip preserves all 6 side-channels accurately.
+    rng = np.random.default_rng(123)
+    sample_ds: dict[str, np.ndarray] = {
+        "obs": rng.standard_normal((5, cfg.obs_dim)).astype(np.float32),
+        "atype": np.array([0, 2, 3, 6, 7], dtype=np.int64),
+        "arg0": np.array([0, 1, 2, 0, 3], dtype=np.int64),
+        "arg1": np.array([0, 15, 4, 0, 0], dtype=np.int64),
+        "weights": np.ones(5, dtype=np.float32),
+        "value_target": np.linspace(-0.5, 0.5, 5, dtype=np.float32),
+        "unit_id_grid": rng.integers(0, cfg.num_fighters + 1, size=(5, 4, 14, 9), dtype=np.int32),
+        "buff_bits": rng.integers(0, 256, size=(5, 4, 14, 9), dtype=np.int32),
+        "buff_stacks": rng.integers(0, 10, size=(5, 4, 14, 9), dtype=np.uint8),
+        "wave_history": rng.random((5, 12, 16), dtype=np.float32),
+        "live_combat": rng.random((5, 4, 4), dtype=np.float32),
+        "tower_cells": rng.integers(-1, 126, size=(5, 64), dtype=np.int32),
+    }
+    for mk in MASK_KEYS:
+        sample_ds[mk] = np.repeat(st0[mk][:1], 5, axis=0)
+    shard_p = tmp_path / "shard_00000.npz"
+    save_distill_shard(shard_p, sample_ds)
+    reloaded = load_distill_shard(shard_p)
+    for ek in V2_EXTRA_KEYS:
+        assert ek in reloaded, f"missing {ek} after shard round-trip"
+        assert reloaded[ek].shape == sample_ds[ek].shape
+        if np.issubdtype(sample_ds[ek].dtype, np.floating):
+            assert np.allclose(reloaded[ek], sample_ds[ek], atol=1e-5)
+        else:
+            assert np.array_equal(reloaded[ek], sample_ds[ek])
+
+    # 4. Legacy v2 (without the 5 new use_* flags) checkpoint still loads cleanly.
+    legacy_v2_cfg = PolicyConfig.v2_from_bridge(
+        bridge,
+        hidden_dim=96,
+        num_blocks=1,
+        spatial_channels=24,
+        spatial_blocks=2,
+        value_bins=21,
+        use_buff_grid=False,
+        use_live_combat=False,
+        use_wave_history=False,
+        use_spatial_tower_head=False,
+        use_entity_transformer=False,
+    )
+    legacy_ckpt = tmp_path / "legacy_v2.pt"
+    save_checkpoint(legacy_ckpt, Ltd2ActorCritic(legacy_v2_cfg))
+    legacy_loaded, _ = load_checkpoint(legacy_ckpt, device="cpu")
+    assert legacy_loaded.cfg.arch_version == "v2"
+    assert legacy_loaded.entity_encoder is None
+    assert legacy_loaded.wave_history_encoder is None
+    assert legacy_loaded.tower_query is None

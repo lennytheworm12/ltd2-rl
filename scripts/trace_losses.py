@@ -10,7 +10,7 @@ import ltd2_env_rs
 import numpy as np
 import torch
 
-from ltd2_rl.model import grid_np_to_torch, load_checkpoint, masks_np_to_torch
+from ltd2_rl.model import load_checkpoint, masks_np_to_torch, v2_extras_np_to_torch
 from ltd2_rl.ppo import _select_device
 
 
@@ -91,11 +91,11 @@ def main() -> None:
                     entry["opp_king_hp"] = float(row[12])
 
         obs_t = torch.as_tensor(obs_np, device=dev, dtype=torch.float32)
-        grid_t = grid_np_to_torch(state, dev)
+        extras_t = v2_extras_np_to_torch(state, dev)
         masks_t = masks_np_to_torch(state, dev)
         with torch.inference_mode(), amp_ctx:
             at_t, a0_t, a1_t, _, _, _ = model.act(
-                obs_t, masks_t, deterministic=True, need_entropy=False, unit_id_grid=grid_t
+                obs_t, masks_t, deterministic=True, need_entropy=False, extras=extras_t
             )
         act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
         at_np = act_cpu[:, 0].astype(np.uint8)
