@@ -17,12 +17,14 @@ import torch.nn.functional as F
 from ltd2_rl.action_codec import ActionType
 from ltd2_rl.league import HEURISTIC_OPPONENT, PLATINUM_OPPONENT, OpponentPool
 from ltd2_rl.model import (
+    V2_EXTRA_KEYS,
     Ltd2ActorCritic,
     PolicyConfig,
-    grid_np_to_torch,
     load_checkpoint,
     masks_np_to_torch,
     save_checkpoint,
+    slice_v2_extras,
+    v2_extras_np_to_torch,
 )
 
 
@@ -73,6 +75,15 @@ class PPOConfig:
     value_bins: int = 1
     aux_leak_head: bool = False
     aux_leak_coef: float = 0.0
+    use_buff_grid: bool | None = None
+    use_live_combat: bool | None = None
+    use_wave_history: bool | None = None
+    use_spatial_tower_head: bool | None = None
+    use_entity_transformer: bool | None = None
+    entity_dim: int = 192
+    entity_layers: int = 2
+    entity_heads: int = 4
+    max_entities: int = 96
     league_ckpts: tuple[str, ...] = ()
     base_seed: int = 1000
     device: str = "auto"
@@ -130,15 +141,11 @@ def _stack_batch(
     env_idx = np.asarray([s["env_idx"] for s in samples], dtype=np.int64)
     obs_dim = rollout_states[0]["obs"].shape[1]
     obs_out = np.empty((n, obs_dim), dtype=np.float32)
-    has_grid = "unit_id_grid" in rollout_states[0]
-    grid_out = (
-        np.empty(
-            (n, *rollout_states[0]["unit_id_grid"].shape[1:]),
-            dtype=rollout_states[0]["unit_id_grid"].dtype,
-        )
-        if has_grid
-        else None
-    )
+    present_extras = tuple(k for k in V2_EXTRA_KEYS if k in rollout_states[0])
+    extra_outs: dict[str, np.ndarray] = {
+        k: np.empty((n, *rollout_states[0][k].shape[1:]), dtype=rollout_states[0][k].dtype)
+        for k in present_extras
+    }
     aux_leak_target = np.zeros((n, 2), dtype=np.float32)
     aux_leak_valid = np.zeros(n, dtype=bool)
     for idx_s, s in enumerate(samples):
@@ -160,8 +167,8 @@ def _stack_batch(
         "aux_leak_target": aux_leak_target,
         "aux_leak_valid": aux_leak_valid,
     }
-    if grid_out is not None:
-        out["unit_id_grid"] = grid_out
+    for k, arr in extra_outs.items():
+        out[k] = arr
     for k in mask_keys:
         sample0 = rollout_states[0][k]
         out[k] = np.empty((n, *sample0.shape[1:]), dtype=sample0.dtype)
@@ -181,8 +188,8 @@ def _stack_batch(
             e = e_sorted[pos : pos + c]
             st = rollout_states[t]
             obs_out[dst] = st["obs"][e]
-            if grid_out is not None:
-                grid_out[dst] = st["unit_id_grid"][e]
+            for k, arr in extra_outs.items():
+                arr[dst] = st[k][e]
             for k in mask_keys:
                 out[k][dst] = st[k][e]
             pos += c
@@ -263,6 +270,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     elif cfg.init_ckpt:
         model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
     else:
+        is_v2 = cfg.arch_version == "v2"
         pol_cfg = PolicyConfig.from_bridge(
             bridge,
             hidden_dim=cfg.hidden_dim,
@@ -274,6 +282,19 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             spatial_blocks=cfg.spatial_blocks,
             value_bins=cfg.value_bins,
             aux_leak_head=cfg.aux_leak_head,
+            use_buff_grid=is_v2 if cfg.use_buff_grid is None else cfg.use_buff_grid,
+            use_live_combat=is_v2 if cfg.use_live_combat is None else cfg.use_live_combat,
+            use_wave_history=is_v2 if cfg.use_wave_history is None else cfg.use_wave_history,
+            use_spatial_tower_head=(
+                is_v2 if cfg.use_spatial_tower_head is None else cfg.use_spatial_tower_head
+            ),
+            use_entity_transformer=(
+                is_v2 if cfg.use_entity_transformer is None else cfg.use_entity_transformer
+            ),
+            entity_dim=cfg.entity_dim,
+            entity_layers=cfg.entity_layers,
+            entity_heads=cfg.entity_heads,
+            max_entities=cfg.max_entities,
         )
         model = Ltd2ActorCritic(pol_cfg).to(dev)
 
@@ -412,7 +433,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             slots_np = state["current_slots"]
             waves_np = state["waves"]
             obs_t = torch.as_tensor(obs_np, device=dev, dtype=torch.float32)
-            grid_t = grid_np_to_torch(state, dev)
+            extras_t = v2_extras_np_to_torch(state, dev)
             masks_t = masks_np_to_torch(state, dev)
 
             with torch.inference_mode(), amp_ctx:
@@ -422,7 +443,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     deterministic=False,
                     need_entropy=False,
                     temperature=cur_temp,
-                    unit_id_grid=grid_t,
+                    extras=extras_t,
                 )
 
             act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
@@ -474,13 +495,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         opp_model = pool.get_model(opp_name, dev)
                         idx_t = torch.as_tensor(idxs, device=dev, dtype=torch.long)
                         sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
-                        sub_grid = grid_t[idx_t] if grid_t is not None else None
+                        sub_extras = slice_v2_extras(extras_t, idx_t)
                         oat, oa0, oa1, _, _, _ = opp_model.act(
                             obs_t[idx_t],
                             sub_masks,
                             deterministic=False,
                             need_entropy=False,
-                            unit_id_grid=sub_grid,
+                            extras=sub_extras,
                         )
                         oact_cpu = torch.stack([oat, oa0, oa1], dim=-1).cpu().numpy()
                         for pos, ei in enumerate(idxs):
@@ -589,7 +610,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             cur_vals = (
                 model.value(
                     torch.as_tensor(state["obs"], device=dev, dtype=torch.float32),
-                    unit_id_grid=grid_np_to_torch(state, dev),
+                    extras=v2_extras_np_to_torch(state, dev),
                 )
                 .float()
                 .cpu()
@@ -621,11 +642,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             adv = (adv - adv.mean()) / (adv.std() + 1e-8)
 
         obs_b = torch.from_numpy(batch_np["obs"]).to(dev)
-        grid_b = (
-            torch.from_numpy(batch_np["unit_id_grid"]).to(dev, dtype=torch.long)
-            if "unit_id_grid" in batch_np
-            else None
-        )
+        extras_b = v2_extras_np_to_torch(batch_np, dev)
         at_b = torch.from_numpy(batch_np["atype"]).to(dev)
         a0_b = torch.from_numpy(batch_np["arg0"]).to(dev)
         a1_b = torch.from_numpy(batch_np["arg1"]).to(dev)
@@ -653,7 +670,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             for mb_idx, start in enumerate(range(0, n_samples, mb_size)):
                 idx = perm[start : start + mb_size]
                 mb_masks = {k: v[idx] for k, v in masks_b.items()}
-                mb_grid = grid_b[idx] if grid_b is not None else None
+                mb_extras = slice_v2_extras(extras_b, idx)
                 with amp_ctx:
                     new_lp, ent, _val, v_raw, aux_leak, _ = model.evaluate_actions_rich(
                         obs_b[idx],
@@ -662,7 +679,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         a0_b[idx],
                         a1_b[idx],
                         temperature=cur_temp,
-                        unit_id_grid=mb_grid,
+                        extras=mb_extras,
                     )
                     ratio = (new_lp - old_lp_b[idx]).exp()
                     surr1 = ratio * adv_b[idx]
@@ -690,7 +707,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                             n_aux += 1
                     if ref_model is not None and cur_bc_kl > 0.0:
                         kl = model.kl_action_type_to(
-                            ref_model, obs_b[idx], mb_masks, unit_id_grid=mb_grid
+                            ref_model, obs_b[idx], mb_masks, extras=mb_extras
                         )
                         loss = loss + cur_bc_kl * kl
                         kl_sum += float(kl.item())
@@ -699,7 +716,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         with torch.no_grad():
                             kl_sum += float(
                                 model.kl_action_type_to(
-                                    ref_model, obs_b[idx], mb_masks, unit_id_grid=mb_grid
+                                    ref_model, obs_b[idx], mb_masks, extras=mb_extras
                                 ).item()
                             )
                             n_kl += 1
@@ -959,11 +976,11 @@ def evaluate_vs_heuristic(
     guard = 0
     while not bool(done_flags.all()) and guard < 15_000:
         obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
-        grid_t = grid_np_to_torch(state, dev)
+        extras_t = v2_extras_np_to_torch(state, dev)
         masks_t = masks_np_to_torch(state, dev)
         with torch.inference_mode(), amp_ctx:
             at_t, a0_t, a1_t, _, _, _ = model.act(
-                obs_t, masks_t, deterministic=deterministic, need_entropy=False, unit_id_grid=grid_t
+                obs_t, masks_t, deterministic=deterministic, need_entropy=False, extras=extras_t
             )
 
         act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
@@ -1054,11 +1071,11 @@ def evaluate_vs_platinum(
     guard = 0
     while not bool(done_flags.all()) and guard < 15_000:
         obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
-        grid_t = grid_np_to_torch(state, dev)
+        extras_t = v2_extras_np_to_torch(state, dev)
         masks_t = masks_np_to_torch(state, dev)
         with torch.inference_mode(), amp_ctx:
             at_t, a0_t, a1_t, _, _, _ = model.act(
-                obs_t, masks_t, deterministic=deterministic, need_entropy=False, unit_id_grid=grid_t
+                obs_t, masks_t, deterministic=deterministic, need_entropy=False, extras=extras_t
             )
 
         act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
@@ -1160,20 +1177,20 @@ def evaluate_vs_model(
         a1_np = np.zeros(games, dtype=np.int32)
 
         obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
-        grid_t = grid_np_to_torch(state, dev)
+        extras_t = v2_extras_np_to_torch(state, dev)
         masks_t = masks_np_to_torch(state, dev)
 
         if pol_turn.any():
             idx_p = torch.as_tensor(np.flatnonzero(pol_turn), device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_p] for k, v in masks_t.items()}
-            sub_grid = grid_t[idx_p] if grid_t is not None else None
+            sub_extras = slice_v2_extras(extras_t, idx_p)
             with torch.inference_mode(), amp_ctx:
                 at_p, a0_p, a1_p, _, _, _ = model.act(
                     obs_t[idx_p],
                     sub_masks,
                     deterministic=deterministic,
                     need_entropy=False,
-                    unit_id_grid=sub_grid,
+                    extras=sub_extras,
                 )
             act_cpu = torch.stack([at_p, a0_p, a1_p], dim=-1).cpu().numpy()
             pos_p = np.flatnonzero(pol_turn)
@@ -1184,14 +1201,14 @@ def evaluate_vs_model(
         if opp_turn.any():
             idx_o = torch.as_tensor(np.flatnonzero(opp_turn), device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_o] for k, v in masks_t.items()}
-            sub_grid = grid_t[idx_o] if grid_t is not None else None
+            sub_extras = slice_v2_extras(extras_t, idx_o)
             with torch.inference_mode(), amp_ctx:
                 at_o, a0_o, a1_o, _, _, _ = opponent_model.act(
                     obs_t[idx_o],
                     sub_masks,
                     deterministic=deterministic,
                     need_entropy=False,
-                    unit_id_grid=sub_grid,
+                    extras=sub_extras,
                 )
             act_cpu = torch.stack([at_o, a0_o, a1_o], dim=-1).cpu().numpy()
             pos_o = np.flatnonzero(opp_turn)

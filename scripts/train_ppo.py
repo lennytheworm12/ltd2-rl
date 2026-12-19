@@ -25,8 +25,14 @@ def main() -> None:
     p.add_argument("--spatial-blocks", type=int, default=4)
     p.add_argument("--unit-emb-dim", type=int, default=32)
     p.add_argument("--value-bins", type=int, default=None, help="1=scalar MSE (v1), 51=HL-Gauss (v2)")
+    p.add_argument("--vf-coef", type=float, default=0.5, help="Critic loss weight (use 0.15-0.25 for 51-bin HL-Gauss)")
     p.add_argument("--aux-leak-head", action="store_true", default=False)
     p.add_argument("--aux-leak-coef", type=float, default=0.0)
+    p.add_argument("--no-entity-transformer", dest="use_entity_transformer", action="store_false", default=None)
+    p.add_argument("--entity-dim", type=int, default=192)
+    p.add_argument("--entity-layers", type=int, default=2)
+    p.add_argument("--entity-heads", type=int, default=4)
+    p.add_argument("--max-entities", type=int, default=96)
     p.add_argument(
         "--league-ckpt",
         action="append",
@@ -103,6 +109,7 @@ def main() -> None:
         ppo_epochs=args.ppo_epochs,
         ent_coef=args.ent_coef,
         ent_coef_end=args.ent_coef_end,
+        vf_coef=args.vf_coef,
         max_waves=args.max_waves,
         hidden_dim=hidden_dim,
         num_blocks=num_blocks,
@@ -114,6 +121,11 @@ def main() -> None:
         value_bins=value_bins,
         aux_leak_head=args.aux_leak_head,
         aux_leak_coef=args.aux_leak_coef,
+        use_entity_transformer=args.use_entity_transformer,
+        entity_dim=args.entity_dim,
+        entity_layers=args.entity_layers,
+        entity_heads=args.entity_heads,
+        max_entities=args.max_entities,
         league_ckpts=tuple(args.league_ckpt),
         lr=args.lr,
         lr_end=args.lr_end,

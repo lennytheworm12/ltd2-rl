@@ -30,6 +30,16 @@ def main() -> None:
     p.add_argument("--student-unit-emb-dim", type=int, default=32)
     p.add_argument("--student-value-bins", type=int, default=51)
     p.add_argument("--student-aux-leak-head", action="store_true", default=False)
+    p.add_argument(
+        "--no-student-entity-transformer",
+        dest="student_use_entity_transformer",
+        action="store_false",
+        default=True,
+    )
+    p.add_argument("--student-entity-dim", type=int, default=192)
+    p.add_argument("--student-entity-layers", type=int, default=2)
+    p.add_argument("--student-entity-heads", type=int, default=4)
+    p.add_argument("--student-max-entities", type=int, default=96)
     p.add_argument("--generate-shards", default=None, help="Stage 1 (PC CPU): write lookahead targets to shard_*.npz dir and exit")
     p.add_argument("--roots-per-shard", type=int, default=256)
     p.add_argument("--train-shards", default=None, help="Stage 2 (Colab/local GPU): train student from existing shard_*.npz dir")
@@ -72,6 +82,11 @@ def main() -> None:
         student_unit_emb_dim=args.student_unit_emb_dim,
         student_value_bins=args.student_value_bins,
         student_aux_leak_head=args.student_aux_leak_head,
+        student_use_entity_transformer=args.student_use_entity_transformer,
+        student_entity_dim=args.student_entity_dim,
+        student_entity_layers=args.student_entity_layers,
+        student_entity_heads=args.student_entity_heads,
+        student_max_entities=args.student_max_entities,
         num_roots=args.roots,
         roots_per_batch=args.roots_per_batch,
         num_branches=args.branches,

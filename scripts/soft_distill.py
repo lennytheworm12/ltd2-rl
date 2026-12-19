@@ -37,6 +37,11 @@ def main() -> None:
     p.add_argument("--unit-emb-dim", type=int, default=32)
     p.add_argument("--value-bins", type=int, default=51)
     p.add_argument("--aux-leak-head", action="store_true", default=False)
+    p.add_argument("--no-entity-transformer", dest="use_entity_transformer", action="store_false", default=True)
+    p.add_argument("--entity-dim", type=int, default=192)
+    p.add_argument("--entity-layers", type=int, default=2)
+    p.add_argument("--entity-heads", type=int, default=4)
+    p.add_argument("--max-entities", type=int, default=96)
     p.add_argument("--max-waves", type=int, default=21)
     p.add_argument("--seed", type=int, default=3000)
     p.add_argument("--threads", type=int, default=12)
@@ -68,6 +73,11 @@ def main() -> None:
         unit_emb_dim=args.unit_emb_dim,
         value_bins=args.value_bins,
         aux_leak_head=args.aux_leak_head,
+        use_entity_transformer=args.use_entity_transformer,
+        entity_dim=args.entity_dim,
+        entity_layers=args.entity_layers,
+        entity_heads=args.entity_heads,
+        max_entities=args.max_entities,
         max_waves=args.max_waves,
         base_seed=args.seed,
         device=args.device,

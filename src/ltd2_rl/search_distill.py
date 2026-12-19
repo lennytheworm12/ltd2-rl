@@ -16,12 +16,14 @@ import torch
 
 from ltd2_rl.action_codec import ActionType
 from ltd2_rl.model import (
+    V2_EXTRA_KEYS,
     Ltd2ActorCritic,
     PolicyConfig,
-    grid_np_to_torch,
     load_checkpoint,
     masks_np_to_torch,
     save_checkpoint,
+    slice_v2_extras,
+    v2_extras_np_to_torch,
 )
 from ltd2_rl.ppo import _select_device, evaluate_vs_model, evaluate_vs_platinum
 
@@ -60,6 +62,11 @@ class SearchDistillConfig:
     student_unit_emb_dim: int = 32
     student_value_bins: int = 51
     student_aux_leak_head: bool = False
+    student_use_entity_transformer: bool = True
+    student_entity_dim: int = 192
+    student_entity_layers: int = 2
+    student_entity_heads: int = 4
+    student_max_entities: int = 96
     num_roots: int = 64
     roots_per_batch: int = 16
     num_branches: int = 8
@@ -143,7 +150,7 @@ def collect_root_snapshots(
             break
 
         obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
-        grid_t = grid_np_to_torch(state, dev)
+        extras_t = v2_extras_np_to_torch(state, dev)
         masks_t = masks_np_to_torch(state, dev)
         use_plat_opp = cfg.opponent_platinum and opp_model is None
         is_opp = (slots > 4) & ((opp_model is not None) | use_plat_opp)
@@ -156,14 +163,14 @@ def collect_root_snapshots(
         if len(pol_idx) > 0:
             idx_t = torch.as_tensor(pol_idx, device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
-            sub_grid = grid_t[idx_t] if grid_t is not None else None
+            sub_extras = slice_v2_extras(extras_t, idx_t)
             with torch.inference_mode():
                 at_t, a0_t, a1_t, _, _, _ = model.act(
                     obs_t[idx_t],
                     sub_masks,
                     deterministic=False,
                     need_entropy=False,
-                    unit_id_grid=sub_grid,
+                    extras=sub_extras,
                 )
             act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
             at_np[pol_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -174,14 +181,14 @@ def collect_root_snapshots(
             opp_idx = np.flatnonzero(is_opp)
             idx_t = torch.as_tensor(opp_idx, device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
-            sub_grid = grid_t[idx_t] if grid_t is not None else None
+            sub_extras = slice_v2_extras(extras_t, idx_t)
             with torch.inference_mode():
                 at_t, a0_t, a1_t, _, _, _ = opp_model.act(
                     obs_t[idx_t],
                     sub_masks,
                     deterministic=False,
                     need_entropy=False,
-                    unit_id_grid=sub_grid,
+                    extras=sub_extras,
                 )
             act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
             at_np[opp_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -215,7 +222,7 @@ def search_and_extract_targets(
     chunk_roots = max(1, cfg.roots_per_batch)
 
     obs_chunks: list[np.ndarray] = []
-    grid_chunks: list[np.ndarray] = []
+    extra_chunks: dict[str, list[np.ndarray]] = {k: [] for k in V2_EXTRA_KEYS}
     mask_chunks: dict[str, list[np.ndarray]] = {k: [] for k in MASK_KEYS}
     atype_list: list[int] = []
     arg0_list: list[int] = []
@@ -275,7 +282,7 @@ def search_and_extract_targets(
             saved_states.append(state)
 
             obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
-            grid_t = grid_np_to_torch(state, dev)
+            extras_t = v2_extras_np_to_torch(state, dev)
             masks_t = masks_np_to_torch(state, dev)
 
             at_np = np.zeros(total_b, dtype=np.uint8)
@@ -301,14 +308,14 @@ def search_and_extract_targets(
                 g_idx = np.flatnonzero(greedy_mask)
                 idx_t = torch.as_tensor(g_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
-                sub_g = grid_t[idx_t] if grid_t is not None else None
+                sub_e = slice_v2_extras(extras_t, idx_t)
                 with torch.inference_mode():
                     at_t, a0_t, a1_t, _, _, _ = model.act(
                         obs_t[idx_t],
                         sub_m,
                         deterministic=True,
                         need_entropy=False,
-                        unit_id_grid=sub_g,
+                        extras=sub_e,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[g_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -319,7 +326,7 @@ def search_and_extract_targets(
                 e_idx = np.flatnonzero(explore_mask)
                 idx_t = torch.as_tensor(e_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
-                sub_g = grid_t[idx_t] if grid_t is not None else None
+                sub_e = slice_v2_extras(extras_t, idx_t)
 
                 # Force distinct legal initial action types across branches 1..K-1 on their first move
                 # so Build/Upgrade/Worker/Merc lines are always explored even under peaked BC priors.
@@ -345,7 +352,7 @@ def search_and_extract_targets(
                         deterministic=False,
                         need_entropy=False,
                         temperature=cfg.search_temp,
-                        unit_id_grid=sub_g,
+                        extras=sub_e,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[e_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -356,7 +363,7 @@ def search_and_extract_targets(
                 o_idx = np.flatnonzero(other_pol_mask)
                 idx_t = torch.as_tensor(o_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
-                sub_g = grid_t[idx_t] if grid_t is not None else None
+                sub_e = slice_v2_extras(extras_t, idx_t)
                 with torch.inference_mode():
                     at_t, a0_t, a1_t, _, _, _ = model.act(
                         obs_t[idx_t],
@@ -364,7 +371,7 @@ def search_and_extract_targets(
                         deterministic=False,
                         need_entropy=False,
                         temperature=cfg.opp_temp,
-                        unit_id_grid=sub_g,
+                        extras=sub_e,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[o_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -375,7 +382,7 @@ def search_and_extract_targets(
                 op_idx = np.flatnonzero(is_opp)
                 idx_t = torch.as_tensor(op_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
-                sub_g = grid_t[idx_t] if grid_t is not None else None
+                sub_e = slice_v2_extras(extras_t, idx_t)
                 with torch.inference_mode():
                     at_t, a0_t, a1_t, _, _, _ = opp_model.act(
                         obs_t[idx_t],
@@ -383,7 +390,7 @@ def search_and_extract_targets(
                         deterministic=False,
                         need_entropy=False,
                         temperature=cfg.opp_temp,
-                        unit_id_grid=sub_g,
+                        extras=sub_e,
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 at_np[op_idx] = act_cpu[:, 0].astype(np.uint8)
@@ -414,7 +421,7 @@ def search_and_extract_targets(
             leaf_vals = (
                 model.value(
                     torch.as_tensor(state["obs"], device=dev, dtype=torch.float32),
-                    unit_id_grid=grid_np_to_torch(state, dev),
+                    extras=v2_extras_np_to_torch(state, dev),
                 )
                 .float()
                 .cpu()
@@ -457,11 +464,10 @@ def search_and_extract_targets(
             # Extract per-step slices for this winning branch.
             b_obs = np.stack([saved_states[sid]["obs"][best_idx] for sid in step_ids], axis=0)
             obs_chunks.append(b_obs.astype(np.float32))
-            if "unit_id_grid" in saved_states[0]:
-                b_grid = np.stack(
-                    [saved_states[sid]["unit_id_grid"][best_idx] for sid in step_ids], axis=0
-                )
-                grid_chunks.append(b_grid.astype(np.uint16))
+            for ek in V2_EXTRA_KEYS:
+                if ek in saved_states[0]:
+                    b_ex = np.stack([saved_states[sid][ek][best_idx] for sid in step_ids], axis=0)
+                    extra_chunks[ek].append(b_ex)
             for k in MASK_KEYS:
                 b_m = np.stack([saved_states[sid][k][best_idx] for sid in step_ids], axis=0)
                 mask_chunks[k].append(b_m)
@@ -488,8 +494,9 @@ def search_and_extract_targets(
         "weights": np.asarray(weight_list, dtype=np.float32),
         "value_target": np.asarray(vtarget_list, dtype=np.float32),
     }
-    if grid_chunks:
-        dataset["unit_id_grid"] = np.concatenate(grid_chunks, axis=0)
+    for ek in V2_EXTRA_KEYS:
+        if extra_chunks[ek]:
+            dataset[ek] = np.concatenate(extra_chunks[ek], axis=0)
     for k in MASK_KEYS:
         dataset[k] = np.concatenate(mask_chunks[k], axis=0)
 
@@ -501,8 +508,27 @@ def search_and_extract_targets(
     }
 
 
+_SHARD_EXTRA_SAVE_DTYPES: dict[str, Any] = {
+    "unit_id_grid": np.uint16,
+    "buff_bits": np.uint16,
+    "buff_stacks": np.uint8,
+    "wave_history": np.float32,
+    "live_combat": np.float32,
+    "tower_cells": np.int16,
+}
+
+_SHARD_EXTRA_LOAD_DTYPES: dict[str, Any] = {
+    "unit_id_grid": np.int32,
+    "buff_bits": np.int32,
+    "buff_stacks": np.uint8,
+    "wave_history": np.float32,
+    "live_combat": np.float32,
+    "tower_cells": np.int32,
+}
+
+
 def save_distill_shard(shard_path: str | Path, dataset: dict[str, np.ndarray]) -> dict[str, Any]:
-    """Saves a search/distillation dataset shard in compact float16/uint16/bool NPZ format."""
+    """Saves a search/distillation dataset shard in compact float16/uint16/int16/bool NPZ format."""
     p = Path(shard_path)
     p.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, np.ndarray] = {
@@ -513,8 +539,9 @@ def save_distill_shard(shard_path: str | Path, dataset: dict[str, np.ndarray]) -
         "weights": dataset["weights"].astype(np.float32),
         "value_target": dataset["value_target"].astype(np.float32),
     }
-    if "unit_id_grid" in dataset:
-        payload["unit_id_grid"] = dataset["unit_id_grid"].astype(np.uint16)
+    for ek, dt in _SHARD_EXTRA_SAVE_DTYPES.items():
+        if ek in dataset:
+            payload[ek] = dataset[ek].astype(dt)
     for k in MASK_KEYS:
         payload[k] = dataset[k].astype(np.bool_)
     np.savez_compressed(p, **payload)
@@ -532,8 +559,9 @@ def load_distill_shard(shard_path: str | Path) -> dict[str, np.ndarray]:
         "weights": raw["weights"].astype(np.float32),
         "value_target": raw["value_target"].astype(np.float32),
     }
-    if "unit_id_grid" in raw:
-        out["unit_id_grid"] = raw["unit_id_grid"].astype(np.int32)
+    for ek, dt in _SHARD_EXTRA_LOAD_DTYPES.items():
+        if ek in raw:
+            out[ek] = raw[ek].astype(dt)
     for k in MASK_KEYS:
         out[k] = raw[k].astype(np.bool_)
     return out
@@ -557,6 +585,11 @@ def _build_student_model(
             unit_emb_dim=cfg.student_unit_emb_dim,
             value_bins=cfg.student_value_bins,
             aux_leak_head=cfg.student_aux_leak_head,
+            use_entity_transformer=cfg.student_use_entity_transformer,
+            entity_dim=cfg.student_entity_dim,
+            entity_layers=cfg.student_entity_layers,
+            entity_heads=cfg.student_entity_heads,
+            max_entities=cfg.student_max_entities,
         )
     else:
         pol_cfg = PolicyConfig.from_bridge(
@@ -688,11 +721,7 @@ def train_from_shards(
             if ep == 1:
                 total_samples += n
             obs_t = torch.from_numpy(ds["obs"]).to(dev)
-            grid_t = (
-                torch.from_numpy(ds["unit_id_grid"]).to(dev, dtype=torch.long)
-                if "unit_id_grid" in ds
-                else None
-            )
+            extras_t = v2_extras_np_to_torch(ds, dev)
             atype_t = torch.from_numpy(ds["atype"]).to(dev)
             arg0_t = torch.from_numpy(ds["arg0"]).to(dev)
             arg1_t = torch.from_numpy(ds["arg1"]).to(dev)
@@ -705,7 +734,7 @@ def train_from_shards(
             for start in range(0, n, mb):
                 idx = perm[start : start + mb]
                 mb_masks = {k: v[idx] for k, v in masks_t.items()}
-                mb_grid = grid_t[idx] if grid_t is not None else None
+                mb_extras = slice_v2_extras(extras_t, idx)
                 with amp_ctx:
                     loss, stats = student.masked_distillation_loss(
                         obs_t[idx],
@@ -716,11 +745,11 @@ def train_from_shards(
                         weights=weight_t[idx],
                         value_target=vt_t[idx],
                         value_coef=cfg.value_coef,
-                        unit_id_grid=mb_grid,
+                        extras=mb_extras,
                     )
                     if anchor_model is not None and cfg.anchor_kl_coef > 0.0:
                         kl = student.kl_action_type_to(
-                            anchor_model, obs_t[idx], mb_masks, unit_id_grid=mb_grid
+                            anchor_model, obs_t[idx], mb_masks, extras=mb_extras
                         )
                         loss = loss + cfg.anchor_kl_coef * kl
 
@@ -813,11 +842,7 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
     epoch_losses: list[float] = []
     if n > 0:
         obs_t = torch.from_numpy(dataset["obs"]).to(dev)
-        grid_t = (
-            torch.from_numpy(dataset["unit_id_grid"].astype(np.int32)).to(dev, dtype=torch.long)
-            if "unit_id_grid" in dataset
-            else None
-        )
+        extras_t = v2_extras_np_to_torch(dataset, dev)
         atype_t = torch.from_numpy(dataset["atype"]).to(dev)
         arg0_t = torch.from_numpy(dataset["arg0"]).to(dev)
         arg1_t = torch.from_numpy(dataset["arg1"]).to(dev)
@@ -836,7 +861,7 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
             for start in range(0, n, mb):
                 idx = perm[start : start + mb]
                 mb_masks = {k: v[idx] for k, v in masks_t.items()}
-                mb_grid = grid_t[idx] if grid_t is not None else None
+                mb_extras = slice_v2_extras(extras_t, idx)
                 with amp_ctx:
                     loss, _ = model.masked_distillation_loss(
                         obs_t[idx],
@@ -847,11 +872,11 @@ def run_search_distillation(cfg: SearchDistillConfig) -> tuple[Ltd2ActorCritic, 
                         weights=weight_t[idx],
                         value_target=vt_t[idx],
                         value_coef=cfg.value_coef,
-                        unit_id_grid=mb_grid,
+                        extras=mb_extras,
                     )
                     if cfg.anchor_kl_coef > 0.0:
                         kl = model.kl_action_type_to(
-                            teacher_model, obs_t[idx], mb_masks, unit_id_grid=mb_grid
+                            teacher_model, obs_t[idx], mb_masks, extras=mb_extras
                         )
                         loss = loss + cfg.anchor_kl_coef * kl
 
@@ -948,6 +973,11 @@ class SoftDistillConfig:
     unit_emb_dim: int = 32
     value_bins: int = 51
     aux_leak_head: bool = False
+    use_entity_transformer: bool = True
+    entity_dim: int = 192
+    entity_layers: int = 2
+    entity_heads: int = 4
+    max_entities: int = 96
     max_waves: int = 21
     base_seed: int = 3000
     device: str = "auto"
@@ -988,6 +1018,11 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
             unit_emb_dim=cfg.unit_emb_dim,
             value_bins=cfg.value_bins,
             aux_leak_head=cfg.aux_leak_head,
+            use_entity_transformer=cfg.use_entity_transformer,
+            entity_dim=cfg.entity_dim,
+            entity_layers=cfg.entity_layers,
+            entity_heads=cfg.entity_heads,
+            max_entities=cfg.max_entities,
         )
     else:
         pol_cfg = PolicyConfig.from_bridge(
@@ -1024,7 +1059,7 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
 
     for rnd in range(1, cfg.rounds + 1):
         obs_buf: list[np.ndarray] = []
-        grid_buf: list[np.ndarray] = []
+        extra_buf: dict[str, list[np.ndarray]] = {k: [] for k in V2_EXTRA_KEYS}
         mask_buf: dict[str, list[np.ndarray]] = {k: [] for k in MASK_KEYS}
         at_buf: list[np.ndarray] = []
         a0_buf: list[np.ndarray] = []
@@ -1032,7 +1067,7 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
 
         for _step in range(cfg.rollout_steps):
             obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
-            grid_t = grid_np_to_torch(state, dev)
+            extras_t = v2_extras_np_to_torch(state, dev)
             masks_t = masks_np_to_torch(state, dev)
             slots = state["current_slots"]
 
@@ -1043,7 +1078,7 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                     deterministic=False,
                     need_entropy=False,
                     temperature=cfg.teacher_temp,
-                    unit_id_grid=grid_t,
+                    extras=extras_t,
                 )
             act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
             at_np = act_cpu[:, 0].astype(np.uint8)
@@ -1070,8 +1105,9 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
             t_idx = np.flatnonzero(~is_plat)
             if len(t_idx) > 0:
                 obs_buf.append(state["obs"][t_idx])
-                if "unit_id_grid" in state:
-                    grid_buf.append(state["unit_id_grid"][t_idx])
+                for ek in V2_EXTRA_KEYS:
+                    if ek in state:
+                        extra_buf[ek].append(state[ek][t_idx])
                 for k in MASK_KEYS:
                     mask_buf[k].append(state[k][t_idx])
                 at_buf.append(at_np[t_idx].astype(np.int64))
@@ -1089,11 +1125,10 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                     )
 
         obs_all = torch.from_numpy(np.concatenate(obs_buf, axis=0)).to(dev)
-        grid_all = (
-            torch.from_numpy(np.concatenate(grid_buf, axis=0)).to(dev, dtype=torch.long)
-            if grid_buf
-            else None
-        )
+        extras_all_np = {
+            ek: np.concatenate(extra_buf[ek], axis=0) for ek in V2_EXTRA_KEYS if extra_buf[ek]
+        }
+        extras_all = v2_extras_np_to_torch(extras_all_np, dev)
         masks_all = {k: torch.from_numpy(np.concatenate(mask_buf[k], axis=0)).to(dev) for k in MASK_KEYS}
         at_all = torch.from_numpy(np.concatenate(at_buf, axis=0)).to(dev)
         a0_all = torch.from_numpy(np.concatenate(a0_buf, axis=0)).to(dev)
@@ -1113,7 +1148,7 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
             for start in range(0, n, mb):
                 idx = perm[start : start + mb]
                 mb_masks = {k: v[idx] for k, v in masks_all.items()}
-                mb_grid = grid_all[idx] if grid_all is not None else None
+                mb_extras = slice_v2_extras(extras_all, idx)
                 with amp_ctx:
                     loss, stats = student.soft_teacher_distillation_loss(
                         teacher=teacher,
@@ -1125,7 +1160,7 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                         temperature=cfg.teacher_temp,
                         value_coef=cfg.value_coef,
                         sub_nll_coef=cfg.sub_nll_coef,
-                        unit_id_grid=mb_grid,
+                        extras=mb_extras,
                     )
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite soft distillation loss at round {rnd}: {loss.item()}")
