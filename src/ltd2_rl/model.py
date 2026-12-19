@@ -662,6 +662,7 @@ def _sample_or_argmax(
     deterministic: bool,
     need_entropy: bool = True,
     temperature: float = 1.0,
+    normalize_entropy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Samples (or takes argmax) from a safely masked categorical distribution via Gumbel-max."""
     masked_logits, has_valid = _safe_masked_logits(logits, mask, temperature=temperature)
@@ -676,6 +677,10 @@ def _sample_or_argmax(
     if need_entropy:
         probs = log_probs.exp()
         entropy = -(probs * log_probs).sum(dim=-1)
+        if normalize_entropy:
+            n_legal = mask.sum(dim=-1).float()
+            denom = n_legal.clamp_min(2.0).log()
+            entropy = torch.where(n_legal > 1.0, entropy / denom, torch.zeros_like(entropy))
         entropy = torch.where(has_valid, entropy, torch.zeros_like(entropy))
     else:
         entropy = torch.zeros_like(chosen_lp)
@@ -688,6 +693,7 @@ def _eval_head(
     target: torch.Tensor,
     active: torch.Tensor,
     temperature: float = 1.0,
+    normalize_entropy: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Computes masked log-prob, entropy, and cross-entropy loss for selected rows."""
     masked_logits, has_valid = _safe_masked_logits(logits, mask, temperature=temperature)
@@ -696,6 +702,10 @@ def _eval_head(
     safe_target = target.clamp(min=0, max=logits.shape[-1] - 1)
     chosen_lp = log_probs.gather(-1, safe_target.unsqueeze(-1)).squeeze(-1)
     entropy = -(probs * log_probs).sum(dim=-1)
+    if normalize_entropy:
+        n_legal = mask.sum(dim=-1).float()
+        denom = n_legal.clamp_min(2.0).log()
+        entropy = torch.where(n_legal > 1.0, entropy / denom, torch.zeros_like(entropy))
     use = active & has_valid
     zero = torch.zeros_like(chosen_lp)
     return (
@@ -1015,6 +1025,7 @@ class Ltd2ActorCritic(nn.Module):
         temperature: float = 1.0,
         unit_id_grid: torch.Tensor | None = None,
         extras: dict[str, torch.Tensor] | None = None,
+        sub_ent_weight: float = 0.1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Samples a guaranteed-legal factored action `(atype, arg0, arg1, log_prob, entropy, value)`."""
         h, cell_feats = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid, extras=extras)
@@ -1047,11 +1058,12 @@ class Ltd2ActorCritic(nn.Module):
                 deterministic,
                 need_entropy=need_entropy,
                 temperature=temperature,
+                normalize_entropy=True,
             )
             arg0[idx] = v_idx
             total_lp[idx] += v_lp
             if need_entropy:
-                total_ent[idx] += v_ent
+                total_ent[idx] += sub_ent_weight * v_ent
 
         # Head 2: Build (fighter -> cell conditioned on fighter + 2D spatial cell features)
         if counts[ActionType.BUILD]:
@@ -1063,6 +1075,7 @@ class Ltd2ActorCritic(nn.Module):
                 deterministic,
                 need_entropy=need_entropy,
                 temperature=temperature,
+                normalize_entropy=True,
             )
             h_cell = h_bld + self.fighter_emb(f_idx.clamp(max=self.cfg.num_fighters - 1))
             cf_sub = cell_feats[idx] if cell_feats is not None else None
@@ -1072,12 +1085,13 @@ class Ltd2ActorCritic(nn.Module):
                 deterministic,
                 need_entropy=need_entropy,
                 temperature=temperature,
+                normalize_entropy=True,
             )
             arg0[idx] = f_idx
             arg1[idx] = c_idx
             total_lp[idx] += f_lp + c_lp
             if need_entropy:
-                total_ent[idx] += f_ent + c_ent
+                total_ent[idx] += 0.5 * sub_ent_weight * (f_ent + c_ent)
 
         # Heads 3, 4, 5, 9, 11: tower-targeted actions
         any_tower = (
@@ -1131,11 +1145,14 @@ class Ltd2ActorCritic(nn.Module):
                 deterministic,
                 need_entropy=need_entropy,
                 temperature=temperature,
+                normalize_entropy=True,
             )
             arg0[idx_t] = t_idx
             total_lp[idx_t] += t_lp
             if need_entropy:
-                total_ent[idx_t] += t_ent
+                is_two_head = (at_sub == ActionType.UPGRADE) | (at_sub == ActionType.USE_TOWER_ABILITY)
+                w_t = torch.where(is_two_head, 0.5 * sub_ent_weight, sub_ent_weight)
+                total_ent[idx_t] += w_t * t_ent
 
             if counts[ActionType.UPGRADE]:
                 idx_u = (atype == ActionType.UPGRADE).nonzero(as_tuple=True)[0]
@@ -1149,11 +1166,12 @@ class Ltd2ActorCritic(nn.Module):
                     deterministic,
                     need_entropy=need_entropy,
                     temperature=temperature,
+                    normalize_entropy=True,
                 )
                 arg1[idx_u] = u_idx
                 total_lp[idx_u] += u_lp
                 if need_entropy:
-                    total_ent[idx_u] += u_ent
+                    total_ent[idx_u] += 0.5 * sub_ent_weight * u_ent
 
             if counts[ActionType.USE_TOWER_ABILITY]:
                 idx_a = (atype == ActionType.USE_TOWER_ABILITY).nonzero(as_tuple=True)[0]
@@ -1167,11 +1185,12 @@ class Ltd2ActorCritic(nn.Module):
                     deterministic,
                     need_entropy=need_entropy,
                     temperature=temperature,
+                    normalize_entropy=True,
                 )
                 arg1[idx_a] = a_idx
                 total_lp[idx_a] += a_lp
                 if need_entropy:
-                    total_ent[idx_a] += a_ent
+                    total_ent[idx_a] += 0.5 * sub_ent_weight * a_ent
 
         # Heads 7, 8, 10, 12: HireMerc, ResearchKing, ChooseSpell, Reroll
         for at_id, head, mask_key in (
@@ -1188,11 +1207,12 @@ class Ltd2ActorCritic(nn.Module):
                     deterministic,
                     need_entropy=need_entropy,
                     temperature=temperature,
+                    normalize_entropy=True,
                 )
                 arg0[idx] = si
                 total_lp[idx] += slp
                 if need_entropy:
-                    total_ent[idx] += sent
+                    total_ent[idx] += sub_ent_weight * sent
 
         return atype, arg0, arg1, total_lp, total_ent, value
 
@@ -1206,6 +1226,7 @@ class Ltd2ActorCritic(nn.Module):
         temperature: float = 1.0,
         unit_id_grid: torch.Tensor | None = None,
         extras: dict[str, torch.Tensor] | None = None,
+        sub_ent_weight: float = 0.1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
         """Evaluates `(log_prob, entropy, value, value_raw, aux_leak_logits, at_logits)` in a single pass."""
         h, cell_feats = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid, extras=extras)
@@ -1234,9 +1255,10 @@ class Ltd2ActorCritic(nn.Module):
                 arg0[idx],
                 all_sub,
                 temperature=temperature,
+                normalize_entropy=True,
             )
             total_lp = total_lp.index_add(0, idx, lp)
-            total_ent = total_ent.index_add(0, idx, ent)
+            total_ent = total_ent.index_add(0, idx, sub_ent_weight * ent)
 
         # Build
         if counts[ActionType.BUILD]:
@@ -1250,6 +1272,7 @@ class Ltd2ActorCritic(nn.Module):
                 a0_sub,
                 all_sub,
                 temperature=temperature,
+                normalize_entropy=True,
             )
             h_cell = h_bld + self.fighter_emb(a0_sub.clamp(min=0, max=self.cfg.num_fighters - 1))
             cf_sub = cell_feats[idx] if cell_feats is not None else None
@@ -1259,9 +1282,10 @@ class Ltd2ActorCritic(nn.Module):
                 arg1[idx],
                 all_sub,
                 temperature=temperature,
+                normalize_entropy=True,
             )
             total_lp = total_lp.index_add(0, idx, lp_f + lp_c)
-            total_ent = total_ent.index_add(0, idx, ent_f + ent_c)
+            total_ent = total_ent.index_add(0, idx, 0.5 * sub_ent_weight * (ent_f + ent_c))
 
         # Tower slot head & conditional Upgrade/Ability heads
         any_tower = (
@@ -1316,9 +1340,12 @@ class Ltd2ActorCritic(nn.Module):
                 arg0[idx_t],
                 all_sub_t,
                 temperature=temperature,
+                normalize_entropy=True,
             )
+            is_two_head = (at_sub == ActionType.UPGRADE) | (at_sub == ActionType.USE_TOWER_ABILITY)
+            w_t = torch.where(is_two_head, 0.5 * sub_ent_weight, sub_ent_weight)
             total_lp = total_lp.index_add(0, idx_t, lp_t)
-            total_ent = total_ent.index_add(0, idx_t, ent_t)
+            total_ent = total_ent.index_add(0, idx_t, w_t * ent_t)
 
             if counts[ActionType.UPGRADE]:
                 idx_u = (atype == ActionType.UPGRADE).nonzero(as_tuple=True)[0]
@@ -1333,9 +1360,10 @@ class Ltd2ActorCritic(nn.Module):
                     arg1[idx_u],
                     all_sub_u,
                     temperature=temperature,
+                    normalize_entropy=True,
                 )
                 total_lp = total_lp.index_add(0, idx_u, lp_u)
-                total_ent = total_ent.index_add(0, idx_u, ent_u)
+                total_ent = total_ent.index_add(0, idx_u, 0.5 * sub_ent_weight * ent_u)
 
             if counts[ActionType.USE_TOWER_ABILITY]:
                 idx_a = (atype == ActionType.USE_TOWER_ABILITY).nonzero(as_tuple=True)[0]
@@ -1350,9 +1378,10 @@ class Ltd2ActorCritic(nn.Module):
                     arg1[idx_a],
                     all_sub_a,
                     temperature=temperature,
+                    normalize_entropy=True,
                 )
                 total_lp = total_lp.index_add(0, idx_a, lp_a)
-                total_ent = total_ent.index_add(0, idx_a, ent_a)
+                total_ent = total_ent.index_add(0, idx_a, 0.5 * sub_ent_weight * ent_a)
 
         # HireMerc, ResearchKing, ChooseSpell, Reroll
         for at_id, head, mask_key in (
@@ -1370,9 +1399,10 @@ class Ltd2ActorCritic(nn.Module):
                     arg0[idx],
                     all_sub,
                     temperature=temperature,
+                    normalize_entropy=True,
                 )
                 total_lp = total_lp.index_add(0, idx, lp_k)
-                total_ent = total_ent.index_add(0, idx, ent_k)
+                total_ent = total_ent.index_add(0, idx, sub_ent_weight * ent_k)
 
         return total_lp, total_ent, value, v_raw, aux_leak, at_logits
 
@@ -1386,6 +1416,7 @@ class Ltd2ActorCritic(nn.Module):
         temperature: float = 1.0,
         unit_id_grid: torch.Tensor | None = None,
         extras: dict[str, torch.Tensor] | None = None,
+        sub_ent_weight: float = 0.1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Evaluates `(log_prob, entropy, value)` for a batch of actions."""
         total_lp, total_ent, value, _, _, _ = self.evaluate_actions_rich(
@@ -1397,6 +1428,7 @@ class Ltd2ActorCritic(nn.Module):
             temperature=temperature,
             unit_id_grid=unit_id_grid,
             extras=extras,
+            sub_ent_weight=sub_ent_weight,
         )
         return total_lp, total_ent, value
 

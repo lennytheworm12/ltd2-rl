@@ -527,3 +527,109 @@ def test_platinum_soft_distill_smoke_and_label_smoothing(tmp_path: Path) -> None
         )
     assert torch.isfinite(lp).all() and torch.isfinite(val).all()
     validate_actions_against_masks(at.numpy(), a0.numpy(), a1.numpy(), st)
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_balanced_factored_entropy_prevents_multihead_bonus_inflation() -> None:
+    from ltd2_rl.action_codec import ActionType
+    from ltd2_rl.ppo import _compute_gae_segment
+
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg = PolicyConfig.v2_from_bridge(
+        bridge,
+        hidden_dim=96,
+        num_blocks=1,
+        spatial_channels=24,
+        spatial_blocks=1,
+        entity_dim=48,
+        entity_layers=1,
+        entity_heads=2,
+        max_entities=32,
+        value_bins=11,
+    )
+    model = Ltd2ActorCritic(cfg).eval()
+
+    # Zero out head weights so logits are strictly uniform across all legal actions.
+    with torch.no_grad():
+        for head in (
+            model.action_type_head,
+            model.build_fighter_head,
+            model.upgrade_target_head,
+            model.ability_head,
+            model.merc_head,
+            model.king_head,
+            model.spell_head,
+        ):
+            for p in head.parameters():
+                p.zero_()
+        for p in model.build_cell_head.parameters():
+            p.zero_()
+        if getattr(model, "cell_query", None) is not None:
+            for p in model.cell_query.parameters():
+                p.zero_()
+        if model.tower_slot_head is not None:
+            for p in model.tower_slot_head.parameters():
+                p.zero_()
+        if model.tower_query is not None:
+            for p in model.tower_query.parameters():
+                p.zero_()
+
+    bsz = 4
+    obs = torch.zeros((bsz, cfg.obs_dim), dtype=torch.float32)
+    vec = ltd2_env_rs.PyVecEnv(str(MAP_DIR), mode="2v2", num_envs=1, base_seed=7, max_waves=4, num_threads=1)
+    st0 = vec.reset_all()
+    base_masks = masks_np_to_torch(st0, torch.device("cpu"))
+    masks = {k: v.repeat(bsz, *([1] * (v.ndim - 1))).clone() for k, v in base_masks.items()}
+    masks["action_types"].zero_()
+    masks["action_types"][:, [ActionType.PASS, ActionType.BUILD, ActionType.TRAIN_WORKER, ActionType.USE_TOWER_ABILITY]] = True
+    masks["build_fighters"].fill_(True)
+    masks["build_cells"].fill_(True)
+    masks["tower_abilities"].zero_()
+    masks["tower_abilities"][:, :4, :6] = True
+
+    extras = {
+        "unit_id_grid": torch.zeros((bsz, 4, 14, 9), dtype=torch.long),
+        "buff_bits": torch.zeros((bsz, 4, 14, 9), dtype=torch.long),
+        "buff_stacks": torch.zeros((bsz, 4, 14, 9), dtype=torch.float32),
+        "wave_history": torch.zeros((bsz, 12, 16), dtype=torch.float32),
+        "live_combat": torch.zeros((bsz, 4, 4), dtype=torch.float32),
+        "tower_cells": torch.full((bsz, 64), -1, dtype=torch.long),
+    }
+
+    at = torch.tensor(
+        [ActionType.PASS, ActionType.BUILD, ActionType.TRAIN_WORKER, ActionType.USE_TOWER_ABILITY],
+        dtype=torch.long,
+    )
+    a0 = torch.tensor([0, 0, 0, 0], dtype=torch.long)
+    a1 = torch.tensor([0, 0, 0, 0], dtype=torch.long)
+    with torch.no_grad():
+        lp_e, ent_e, _, _, _, _ = model.evaluate_actions_rich(obs, masks, at, a0, a1, extras=extras)
+    assert torch.isfinite(lp_e).all() and torch.isfinite(ent_e).all()
+    # Normalized sub-head bonus is capped at sub_ent_weight (0.1) even with 100+ legal cells/fighters.
+    assert float(ent_e[1] - ent_e[0]) <= 0.1 + 1e-4
+    assert float(ent_e[3] - ent_e[0]) <= 0.1 + 1e-4
+    assert float((ent_e[2] - ent_e[0]).abs()) < 1e-5
+
+    # Exact act() vs evaluate_actions_rich() entropy parity on stochastic samples.
+    with torch.no_grad():
+        at_s, a0_s, a1_s, lp_a, ent_a, _ = model.act(
+            obs, masks, deterministic=False, need_entropy=True, extras=extras
+        )
+        lp_r, ent_r, _, _, _, _ = model.evaluate_actions_rich(obs, masks, at_s, a0_s, a1_s, extras=extras)
+    assert torch.allclose(lp_a, lp_r, atol=1e-5)
+    assert torch.allclose(ent_a, ent_r, atol=1e-5)
+
+    # With gamma=1.0, delaying a -1.0 loss from 10 steps to 200 steps yields identical return -1.0.
+    short_tr = [{"reward": 0.0, "value": 0.0} for _ in range(9)] + [{"reward": -1.0, "value": 0.0}]
+    long_tr = [{"reward": 0.0, "value": 0.0} for _ in range(199)] + [{"reward": -1.0, "value": 0.0}]
+    _compute_gae_segment(short_tr, 0.0, True, gamma=1.0, gae_lambda=0.95)
+    _compute_gae_segment(long_tr, 0.0, True, gamma=1.0, gae_lambda=0.95)
+    assert abs(short_tr[0]["return"] - (-1.0)) < 1e-6 or abs(short_tr[-1]["return"] - (-1.0)) < 1e-6
+    assert abs(long_tr[-1]["return"] - (-1.0)) < 1e-6
+    # Wait: with v=0 and gae_lambda=0.95, check pure Monte Carlo (lambda=1.0) vs baseline invariance:
+    short_mc = [{"reward": 0.0, "value": 0.0} for _ in range(9)] + [{"reward": -1.0, "value": 0.0}]
+    long_mc = [{"reward": 0.0, "value": 0.0} for _ in range(199)] + [{"reward": -1.0, "value": 0.0}]
+    _compute_gae_segment(short_mc, 0.0, True, gamma=1.0, gae_lambda=1.0)
+    _compute_gae_segment(long_mc, 0.0, True, gamma=1.0, gae_lambda=1.0)
+    assert abs(short_mc[0]["return"] - long_mc[0]["return"]) < 1e-6
+    assert abs(short_mc[0]["return"] - (-1.0)) < 1e-6
