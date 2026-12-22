@@ -117,6 +117,7 @@ class OpponentPool:
         self,
         *,
         heuristic_prob: float = 0.0,
+        include_gold: bool = True,
         self_play_weight: float = 0.22,
         min_self_play: float = 0.20,
         plat_unlock_gold_wr: float = 0.55,
@@ -127,6 +128,7 @@ class OpponentPool:
         Concentrates rollouts on opponents currently beating the learner (e.g. GoldBot
         while learner lags behind GoldBot), shrinks weak snapshots automatically, and
         smoothly unlocks PlatinumBot once rolling GoldBot win rate exceeds `plat_unlock_gold_wr`.
+        When `include_gold=False`, retires GoldBot (`0%`) and leaves PlatinumBot ungated.
         """
         p_heur = float(np.clip(heuristic_prob, 0.0, 0.5))
         rem = max(0.0, 1.0 - p_heur)
@@ -135,10 +137,14 @@ class OpponentPool:
         plat_ema = float(np.clip(self.entries[PLATINUM_OPPONENT].ema_win_rate, 0.0, 1.0))
         snaps = self.snapshots()
 
-        w_gold = (1.0 - gold_ema) ** 2 + 0.05
-        span = max(1e-6, plat_full_gold_wr - plat_unlock_gold_wr)
-        plat_gate = float(np.clip((gold_ema - plat_unlock_gold_wr) / span, 0.0, 1.0))
-        w_plat = plat_gate * ((1.0 - plat_ema) ** 2 + 0.10)
+        if include_gold:
+            w_gold = (1.0 - gold_ema) ** 2 + 0.05
+            span = max(1e-6, plat_full_gold_wr - plat_unlock_gold_wr)
+            plat_gate = float(np.clip((gold_ema - plat_unlock_gold_wr) / span, 0.0, 1.0))
+            w_plat = plat_gate * ((1.0 - plat_ema) ** 2 + 0.10)
+        else:
+            w_gold = 0.0
+            w_plat = (1.0 - plat_ema) ** 2 + 0.08
         if snaps:
             hardest_loss = max(1.0 - float(np.clip(e.ema_win_rate, 0.0, 1.0)) for e in snaps)
             w_league = 0.45 * (hardest_loss ** 2) + 0.02

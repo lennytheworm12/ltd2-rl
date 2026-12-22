@@ -78,6 +78,13 @@ def main() -> None:
         default=False,
         help="Dynamically adapt GoldBot/PlatinumBot/league/self-play mix via rolling EMA PFSP",
     )
+    p.add_argument(
+        "--no-gold",
+        dest="dynamic_include_gold",
+        action="store_false",
+        default=True,
+        help="With --dynamic-opponents, retire GoldBot (0%) and leave PlatinumBot ungated",
+    )
     p.add_argument("--init", default=None, help="Optional initial BC/PPO checkpoint (.pt)")
     p.add_argument("--bc-kl", type=float, default=0.0, help="Initial KL penalty toward --init")
     p.add_argument("--bc-kl-end", type=float, default=0.0, help="Target KL penalty after decay")
@@ -184,6 +191,7 @@ def main() -> None:
         gold_prob=args.gold_prob,
         platinum_prob=args.platinum_prob,
         dynamic_opponents=args.dynamic_opponents,
+        dynamic_include_gold=args.dynamic_include_gold,
         bc_kl_coef=args.bc_kl,
         bc_kl_end=args.bc_kl_end,
         bc_kl_decay_updates=args.bc_kl_decay_updates,

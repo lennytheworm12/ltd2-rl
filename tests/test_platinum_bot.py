@@ -129,7 +129,17 @@ def test_dynamic_opponent_mix_adapts_to_ema_win_rates(tmp_path: Path) -> None:
     assert m2["platinum"] > m2["gold"]
     assert m2["self_play"] >= 0.20 - 1e-9
 
-    # Regime 3: record_match updates ema_win_rate directionally.
+    # Regime 3: include_gold=False retires GoldBot (0%) and leaves PlatinumBot ungated.
+    pool.entries[GOLD_OPPONENT].ema_win_rate = 0.20
+    pool.entries[PLATINUM_OPPONENT].ema_win_rate = 0.50
+    pool.entries["snap_1"].ema_win_rate = 0.50
+    m3 = pool.compute_dynamic_mix(heuristic_prob=0.0, include_gold=False)
+    assert abs(sum(m3.values()) - 1.0) < 1e-9
+    assert m3["gold"] == 0.0
+    assert m3["platinum"] > 0.40
+    assert m3["self_play"] >= 0.20 - 1e-9
+
+    # Regime 4: record_match updates ema_win_rate directionally.
     before = pool.entries[GOLD_OPPONENT].ema_win_rate
     pool.record_match(GOLD_OPPONENT, 0.0)
     assert pool.entries[GOLD_OPPONENT].ema_win_rate < before

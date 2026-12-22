@@ -70,6 +70,7 @@ class PPOConfig:
     gold_prob: float = 0.0
     platinum_prob: float = 0.0
     dynamic_opponents: bool = False
+    dynamic_include_gold: bool = True
     heuristic_opponent_prob: float | None = None
     max_waves: int = 21
     king_hp_shaping_weight: float = 0.0
@@ -375,7 +376,10 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         p_gold = 0.0
         p_plat = 0.0
     elif cfg.dynamic_opponents:
-        mix = pool.compute_dynamic_mix(heuristic_prob=cfg.heuristic_prob)
+        mix = pool.compute_dynamic_mix(
+            heuristic_prob=cfg.heuristic_prob,
+            include_gold=cfg.dynamic_include_gold,
+        )
         p_self = mix["self_play"]
         p_league = mix["league"]
         p_heur = mix["heuristic"]
@@ -463,7 +467,10 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             was_critic_warmup = False
 
         if cfg.dynamic_opponents and cfg.heuristic_opponent_prob is None:
-            mix = pool.compute_dynamic_mix(heuristic_prob=cfg.heuristic_prob)
+            mix = pool.compute_dynamic_mix(
+                heuristic_prob=cfg.heuristic_prob,
+                include_gold=cfg.dynamic_include_gold,
+            )
             p_self = mix["self_play"]
             p_league = mix["league"]
             p_heur = mix["heuristic"]
@@ -1121,11 +1128,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             eval_s = f" eval_wr={eval_wr:.3f}" if eval_wr is not None else ""
             eval_pl_s = f" eval_plat={eval_plat_wr:.3f}" if eval_plat_wr is not None else ""
             eval_bc_s = f" eval_bc={eval_bc_wr:.3f}" if eval_bc_wr is not None else ""
-            dyn_s = (
-                f" gold={rec['gold_ema_wr']:.2f}(p={p_gold:.2f}) plat_p={p_plat:.2f}"
-                if cfg.dynamic_opponents
-                else ""
-            )
+            if cfg.dynamic_opponents:
+                if cfg.dynamic_include_gold:
+                    dyn_s = f" gold={rec['gold_ema_wr']:.2f}(p={p_gold:.2f}) plat_p={p_plat:.2f}"
+                else:
+                    dyn_s = f" plat={rec['plat_ema_wr']:.2f}(p={p_plat:.2f}) sp={p_self:.2f}"
+            else:
+                dyn_s = ""
             warm_s = " [critic-warmup]" if in_critic_warmup else ""
             print(
                 f"[ppo {cfg.mode}] upd={upd}/{cfg.total_updates} steps={total_env_steps} "
