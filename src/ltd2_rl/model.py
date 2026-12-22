@@ -884,12 +884,23 @@ class Ltd2ActorCritic(nn.Module):
         probs = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
         return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-8)
 
-    def compute_value_loss(self, v_raw: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+    def compute_value_loss(
+        self,
+        v_raw: torch.Tensor,
+        targets: torch.Tensor,
+        weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if self.cfg.value_bins > 1:
             target_probs = self.hl_gauss_target_probs(targets)
             log_probs = F.log_softmax(v_raw.float(), dim=-1)
-            return -(target_probs * log_probs).sum(dim=-1).mean()
-        return F.mse_loss(v_raw.squeeze(-1).float(), targets.float())
+            per_sample = -(target_probs * log_probs).sum(dim=-1)
+        else:
+            per_sample = (v_raw.squeeze(-1).float() - targets.float()).pow(2)
+        if weights is None:
+            return per_sample.mean()
+        w = weights.float()
+        w = w / w.sum().clamp_min(1e-8)
+        return (per_sample * w).sum()
 
     def encode_with_spatial(
         self,
@@ -1469,7 +1480,7 @@ class Ltd2ActorCritic(nn.Module):
 
     def soft_teacher_distillation_loss(
         self,
-        teacher: "Ltd2ActorCritic",
+        teacher: "Ltd2ActorCritic | None",
         obs: torch.Tensor,
         masks: dict[str, torch.Tensor],
         atype: torch.Tensor,
@@ -1481,23 +1492,41 @@ class Ltd2ActorCritic(nn.Module):
         sub_nll_coef: float = 0.5,
         unit_id_grid: torch.Tensor | None = None,
         extras: dict[str, torch.Tensor] | None = None,
+        teacher_at_probs: torch.Tensor | None = None,
+        teacher_val: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Soft warm-start distillation from a teacher at elevated temperature `T` (prevents sharp habit lock-in).
 
         Matches masked teacher action-type soft probabilities `softmax(logits_T / T)` via forward KL,
         plus gentle temperature-scaled NLL on sampled teacher actions and HL-Gauss/MSE critic matching.
+        When `teacher_at_probs` (and `teacher_val` or `value_target`) are precomputed, skips running `teacher`.
         """
-        with torch.no_grad():
-            t_h = teacher.encode(obs, unit_id_grid=unit_id_grid, extras=extras)
-            t_at_logits, has_v = _safe_masked_logits(
-                teacher.action_type_head(t_h), masks["action_types"], temperature=temperature
-            )
-            t_at_probs = F.softmax(t_at_logits, dim=-1)
+        if teacher_at_probs is not None and (teacher_val is not None or value_target is not None or value_coef <= 0.0):
+            t_at_probs = teacher_at_probs.float()
+            has_v = masks["action_types"].any(dim=-1)
             t_val = (
                 value_target.float()
                 if value_target is not None
-                else teacher.value_logits_to_scalar(teacher.value_head(t_h))
+                else (
+                    teacher_val.float()
+                    if teacher_val is not None
+                    else torch.zeros(obs.shape[0], device=obs.device, dtype=torch.float32)
+                )
             )
+        else:
+            if teacher is None:
+                raise ValueError("teacher must be provided when teacher_at_probs/teacher_val are not precomputed")
+            with torch.no_grad():
+                t_h = teacher.encode(obs, unit_id_grid=unit_id_grid, extras=extras)
+                t_at_logits, has_v = _safe_masked_logits(
+                    teacher.action_type_head(t_h), masks["action_types"], temperature=temperature
+                )
+                t_at_probs = F.softmax(t_at_logits, dim=-1)
+                t_val = (
+                    value_target.float()
+                    if value_target is not None
+                    else teacher.value_logits_to_scalar(teacher.value_head(t_h))
+                )
 
         lp, ent, _val, v_raw, _, s_at_raw = self.evaluate_actions_rich(
             obs,
@@ -1638,6 +1667,101 @@ class Ltd2ActorCritic(nn.Module):
             "type_acc": float(acc),
         }
 
+    def action_type_log_probs(
+        self,
+        obs: torch.Tensor,
+        masks: dict[str, torch.Tensor],
+        unit_id_grid: torch.Tensor | None = None,
+        extras: dict[str, torch.Tensor] | None = None,
+        temperature: float = 1.0,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns `(masked_log_probs, has_valid_action)` for the action-type head."""
+        logits, has_v = _safe_masked_logits(
+            self.action_type_head(self.encode(obs, unit_id_grid=unit_id_grid, extras=extras)),
+            masks["action_types"],
+            temperature=temperature,
+        )
+        return F.log_softmax(logits, dim=-1), has_v
+
+    def ref_action_log_probs(
+        self,
+        obs: torch.Tensor,
+        masks: dict[str, torch.Tensor],
+        atype: torch.Tensor,
+        arg0: torch.Tensor,
+        arg1: torch.Tensor,
+        temperature: float = 1.0,
+        unit_id_grid: torch.Tensor | None = None,
+        extras: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns `(ref_at_log_probs, has_valid_action, ref_sub_log_prob)` in one forward pass.
+
+        `ref_sub_log_prob` is `log pi_ref(arg0, arg1 | atype, s)` for the taken action, enabling
+        unbiased k3 KL regularization across all sub-heads (`build_fighter`, `build_cell`,
+        `upgrade_target`, `merc`, `king`, `ability`, `spell`, etc.) with zero extra PPO passes.
+        """
+        joint_lp, _ent, _val, _v_raw, _aux, at_raw = self.evaluate_actions_rich(
+            obs,
+            masks,
+            atype,
+            arg0,
+            arg1,
+            temperature=temperature,
+            unit_id_grid=unit_id_grid,
+            extras=extras,
+            sub_ent_weight=0.0,
+        )
+        at_logits, has_v = _safe_masked_logits(at_raw, masks["action_types"], temperature=temperature)
+        at_lp = F.log_softmax(at_logits, dim=-1)
+        idx = torch.arange(obs.shape[0], device=obs.device)
+        at_taken_lp = at_lp[idx, atype.clamp(0, at_lp.shape[-1] - 1)]
+        sub_lp = joint_lp.float() - at_taken_lp.float()
+        return at_lp, has_v, sub_lp
+
+    @staticmethod
+    def kl_full_action_from_eval(
+        cur_at_logits: torch.Tensor,
+        cur_joint_lp: torch.Tensor,
+        atype: torch.Tensor,
+        ref_at_lp: torch.Tensor,
+        ref_sub_lp: torch.Tensor,
+        mask_at: torch.Tensor,
+        has_v: torch.Tensor,
+        temperature: float = 1.0,
+        sub_kl_weight: float = 1.0,
+    ) -> torch.Tensor:
+        """Exact masked KL on `action_type` + Schulman k3 KL on all conditional sub-heads."""
+        cur_logits, _ = _safe_masked_logits(cur_at_logits, mask_at, temperature=temperature)
+        cur_at_lp = F.log_softmax(cur_logits, dim=-1)
+        cur_p = cur_at_lp.exp()
+        kl_at = (cur_p * (cur_at_lp - ref_at_lp)).sum(dim=-1)
+        if sub_kl_weight > 0.0:
+            idx = torch.arange(cur_at_logits.shape[0], device=cur_at_logits.device)
+            cur_at_taken = cur_at_lp[idx, atype.clamp(0, cur_at_lp.shape[-1] - 1)]
+            cur_sub_lp = cur_joint_lp.float() - cur_at_taken.float()
+            log_r = (ref_sub_lp.float() - cur_sub_lp).clamp(min=-20.0)
+            # C1-smooth Schulman k3 KL with linear tail above log_r=2.0 (prevents exp blowup and dead gradients).
+            log_r_c = log_r.clamp(max=2.0)
+            kl_sub = ((log_r_c.exp() - 1.0 - log_r_c) + (math.e**2 - 1.0) * (log_r - log_r_c)).clamp_min(0.0)
+            kl = kl_at + float(sub_kl_weight) * kl_sub
+        else:
+            kl = kl_at
+        return torch.where(has_v, kl, torch.zeros_like(kl)).mean()
+
+    @staticmethod
+    def kl_action_type_from_logits(
+        cur_at_logits: torch.Tensor,
+        ref_lp: torch.Tensor,
+        mask_at: torch.Tensor,
+        has_v: torch.Tensor,
+    ) -> torch.Tensor:
+        """Computes mean masked KL(pi || ref_pi) reusing already-computed `cur_at_logits` and `ref_lp`."""
+        cur_logits, _ = _safe_masked_logits(cur_at_logits, mask_at)
+        cur_lp = F.log_softmax(cur_logits, dim=-1)
+        cur_p = cur_lp.exp()
+        kl = (cur_p * (cur_lp - ref_lp)).sum(dim=-1)
+        return torch.where(has_v, kl, torch.zeros_like(kl)).mean()
+
     def kl_action_type_to(
         self,
         ref_model: "Ltd2ActorCritic",
@@ -1648,21 +1772,13 @@ class Ltd2ActorCritic(nn.Module):
     ) -> torch.Tensor:
         """Computes mean masked KL(pi || ref_pi) on the action-type distribution."""
         with torch.no_grad():
-            ref_logits, has_v = _safe_masked_logits(
-                ref_model.action_type_head(
-                    ref_model.encode(obs, unit_id_grid=unit_id_grid, extras=extras)
-                ),
-                masks["action_types"],
+            ref_lp, has_v = ref_model.action_type_log_probs(
+                obs, masks, unit_id_grid=unit_id_grid, extras=extras
             )
-            ref_lp = F.log_softmax(ref_logits, dim=-1)
-        cur_logits, _ = _safe_masked_logits(
-            self.action_type_head(self.encode(obs, unit_id_grid=unit_id_grid, extras=extras)),
-            masks["action_types"],
+        cur_logits = self.action_type_head(
+            self.encode(obs, unit_id_grid=unit_id_grid, extras=extras)
         )
-        cur_lp = F.log_softmax(cur_logits, dim=-1)
-        cur_p = cur_lp.exp()
-        kl = (cur_p * (cur_lp - ref_lp)).sum(dim=-1)
-        return torch.where(has_v, kl, torch.zeros_like(kl)).mean()
+        return self.kl_action_type_from_logits(cur_logits, ref_lp, masks["action_types"], has_v)
 
 
 def save_checkpoint(path: str | Path, model: Ltd2ActorCritic, extra: dict[str, Any] | None = None) -> None:
