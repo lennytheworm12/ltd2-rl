@@ -14,8 +14,9 @@ import torch
 from ltd2_rl.model import Ltd2ActorCritic, load_checkpoint
 
 HEURISTIC_OPPONENT = "heuristic"
+GOLD_OPPONENT = "gold"
 PLATINUM_OPPONENT = "platinum"
-FIXED_OPPONENTS = (HEURISTIC_OPPONENT, PLATINUM_OPPONENT)
+FIXED_OPPONENTS = (HEURISTIC_OPPONENT, GOLD_OPPONENT, PLATINUM_OPPONENT)
 
 
 @dataclass
@@ -27,6 +28,7 @@ class OpponentEntry:
     learner_wins: int = 0
     learner_losses: int = 0
     learner_draws: int = 0
+    ema_win_rate: float = 0.5
 
     def learner_win_rate(self) -> float:
         """Smoothed win rate against this opponent from the learner's perspective."""
@@ -43,6 +45,7 @@ class OpponentPool:
         self.learner_elo: float = 1000.0
         self.entries: dict[str, OpponentEntry] = {
             HEURISTIC_OPPONENT: OpponentEntry(name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0),
+            GOLD_OPPONENT: OpponentEntry(name=GOLD_OPPONENT, ckpt_path=None, elo=1250.0),
             PLATINUM_OPPONENT: OpponentEntry(name=PLATINUM_OPPONENT, ckpt_path=None, elo=1400.0),
         }
         self._snapshot_order: list[str] = []
@@ -89,11 +92,11 @@ class OpponentPool:
         self._snapshot_order.append(name)
 
     def sample_league_opponent(self, rng: np.random.Generator) -> OpponentEntry | None:
-        """Samples a frozen snapshot using PFSP weighting `(1 - learner_wr)^2 + 0.15`."""
+        """Samples a frozen snapshot using PFSP weighting `(1 - ema_wr)^2 + 0.15`."""
         snaps = self.snapshots()
         if not snaps:
             return None
-        weights = np.array([(1.0 - e.learner_win_rate()) ** 2 + 0.15 for e in snaps], dtype=np.float64)
+        weights = np.array([(1.0 - e.ema_win_rate) ** 2 + 0.15 for e in snaps], dtype=np.float64)
         probs = weights / weights.sum()
         idx = int(rng.choice(len(snaps), p=probs))
         return snaps[idx]
@@ -105,10 +108,66 @@ class OpponentPool:
             return []
         if len(snaps) <= k:
             return list(snaps)
-        weights = np.array([(1.0 - e.learner_win_rate()) ** 2 + 0.15 for e in snaps], dtype=np.float64)
+        weights = np.array([(1.0 - e.ema_win_rate) ** 2 + 0.15 for e in snaps], dtype=np.float64)
         probs = weights / weights.sum()
         idxs = rng.choice(len(snaps), size=k, replace=False, p=probs)
         return [snaps[int(i)] for i in idxs]
+
+    def compute_dynamic_mix(
+        self,
+        *,
+        heuristic_prob: float = 0.0,
+        self_play_weight: float = 0.22,
+        min_self_play: float = 0.20,
+        plat_unlock_gold_wr: float = 0.55,
+        plat_full_gold_wr: float = 0.85,
+    ) -> dict[str, float]:
+        """Computes adaptive PFSP opponent probabilities from rolling EMA win rates.
+
+        Concentrates rollouts on opponents currently beating the learner (e.g. GoldBot
+        while learner lags behind GoldBot), shrinks weak snapshots automatically, and
+        smoothly unlocks PlatinumBot once rolling GoldBot win rate exceeds `plat_unlock_gold_wr`.
+        """
+        p_heur = float(np.clip(heuristic_prob, 0.0, 0.5))
+        rem = max(0.0, 1.0 - p_heur)
+
+        gold_ema = float(np.clip(self.entries[GOLD_OPPONENT].ema_win_rate, 0.0, 1.0))
+        plat_ema = float(np.clip(self.entries[PLATINUM_OPPONENT].ema_win_rate, 0.0, 1.0))
+        snaps = self.snapshots()
+
+        w_gold = (1.0 - gold_ema) ** 2 + 0.05
+        span = max(1e-6, plat_full_gold_wr - plat_unlock_gold_wr)
+        plat_gate = float(np.clip((gold_ema - plat_unlock_gold_wr) / span, 0.0, 1.0))
+        w_plat = plat_gate * ((1.0 - plat_ema) ** 2 + 0.10)
+        if snaps:
+            hardest_loss = max(1.0 - float(np.clip(e.ema_win_rate, 0.0, 1.0)) for e in snaps)
+            w_league = 0.45 * (hardest_loss ** 2) + 0.02
+        else:
+            w_league = 0.0
+        w_sp = max(1e-6, float(self_play_weight))
+
+        tot = w_sp + w_gold + w_plat + w_league
+        p_sp = rem * (w_sp / tot)
+        p_gold = rem * (w_gold / tot)
+        p_plat = rem * (w_plat / tot)
+        p_league = rem * (w_league / tot)
+
+        # Enforce a self-play floor so the policy never overfits to a single fixed bot.
+        sp_floor = min(rem, max(0.0, float(min_self_play)))
+        if p_sp < sp_floor and (p_gold + p_plat + p_league) > 1e-9:
+            scale = (rem - sp_floor) / (p_gold + p_plat + p_league)
+            p_sp = sp_floor
+            p_gold *= scale
+            p_plat *= scale
+            p_league *= scale
+
+        return {
+            "self_play": float(p_sp),
+            "gold": float(p_gold),
+            "platinum": float(p_plat),
+            "league": float(p_league),
+            "heuristic": float(p_heur),
+        }
 
     def get_model(self, opp_name: str, device: torch.device) -> Ltd2ActorCritic:
         if opp_name in self._model_cache:
@@ -127,8 +186,14 @@ class OpponentPool:
             self._model_cache.popitem(last=False)
         return model
 
-    def record_match(self, opp_name: str, learner_score: float, k_factor: float = 24.0) -> None:
-        """Updates learner/opponent win stats and anchored Elo ratings."""
+    def record_match(
+        self,
+        opp_name: str,
+        learner_score: float,
+        k_factor: float = 24.0,
+        ema_alpha: float = 0.05,
+    ) -> None:
+        """Updates learner/opponent win stats, rolling EMA win rate, and anchored Elo ratings."""
         entry = self.entries.get(opp_name)
         if entry is None:
             return
@@ -139,6 +204,8 @@ class OpponentPool:
             entry.learner_losses += 1
         else:
             entry.learner_draws += 1
+        score_f = float(np.clip(learner_score, 0.0, 1.0))
+        entry.ema_win_rate = (1.0 - ema_alpha) * entry.ema_win_rate + ema_alpha * score_f
 
         expected = 1.0 / (1.0 + 10.0 ** ((entry.elo - self.learner_elo) / 400.0))
         delta = k_factor * (learner_score - expected)
@@ -170,10 +237,20 @@ class OpponentPool:
         ]
         entries: dict[str, OpponentEntry] = {}
         for k, raw in data.get("entries", {}).items():
-            entries[k] = OpponentEntry(**raw)
+            raw_copy = dict(raw)
+            if "ema_win_rate" not in raw_copy:
+                g = int(raw_copy.get("games", 0))
+                w = int(raw_copy.get("learner_wins", 0))
+                d = int(raw_copy.get("learner_draws", 0))
+                raw_copy["ema_win_rate"] = (w + 0.5 * d + 1.0) / (g + 2.0)
+            entries[k] = OpponentEntry(**raw_copy)
         if HEURISTIC_OPPONENT not in entries:
             entries[HEURISTIC_OPPONENT] = OpponentEntry(
                 name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0
+            )
+        if GOLD_OPPONENT not in entries:
+            entries[GOLD_OPPONENT] = OpponentEntry(
+                name=GOLD_OPPONENT, ckpt_path=None, elo=1250.0
             )
         if PLATINUM_OPPONENT not in entries:
             entries[PLATINUM_OPPONENT] = OpponentEntry(
