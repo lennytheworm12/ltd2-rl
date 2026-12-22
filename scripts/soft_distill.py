@@ -20,6 +20,7 @@ def main() -> None:
         required=True,
         help="Frozen teacher checkpoint (.pt), or 'platinum' for native PlatinumBot soft warm-start",
     )
+    p.add_argument("--init", default=None, help="Optional initial student checkpoint (.pt) to continue distilling")
     p.add_argument("--out", required=True, help="Output warm-started v2 checkpoint (.pt)")
     p.add_argument("--mode", choices=["1v1", "2v2"], default="2v2")
     p.add_argument("--num-envs", type=int, default=32)
@@ -32,6 +33,10 @@ def main() -> None:
     p.add_argument("--epochs-per-round", type=int, default=2)
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--lr-end", type=float, default=None, help="Optional cosine decay target LR")
+    p.add_argument("--dagger-prob", type=float, default=0.0, help="Fraction of envs where student drives 1 side under PlatinumBot labels")
+    p.add_argument("--eval-every", type=int, default=0, help="Evaluate vs PlatinumBot every N rounds (saves best to --out)")
+    p.add_argument("--eval-games", type=int, default=16)
     p.add_argument("--value-coef", type=float, default=0.5)
     p.add_argument("--sub-nll-coef", type=float, default=0.5)
     p.add_argument("--arch", choices=["v1", "v2"], default="v2")
@@ -57,6 +62,7 @@ def main() -> None:
     cfg = SoftDistillConfig(
         map_dir=args.map,
         teacher_ckpt=args.teacher,
+        init_ckpt=args.init,
         out_ckpt=args.out,
         mode=args.mode,
         num_envs=args.num_envs,
@@ -69,6 +75,10 @@ def main() -> None:
         epochs_per_round=args.epochs_per_round,
         batch_size=args.batch_size,
         lr=args.lr,
+        lr_end=args.lr_end,
+        dagger_prob=args.dagger_prob,
+        eval_every=args.eval_every,
+        eval_games=args.eval_games,
         value_coef=args.value_coef,
         sub_nll_coef=args.sub_nll_coef,
         student_arch=args.arch,

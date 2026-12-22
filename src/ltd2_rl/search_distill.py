@@ -13,19 +13,26 @@ from typing import Any
 import ltd2_env_rs
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from ltd2_rl.action_codec import ActionType
 from ltd2_rl.model import (
     V2_EXTRA_KEYS,
     Ltd2ActorCritic,
     PolicyConfig,
+    _safe_masked_logits,
     load_checkpoint,
     masks_np_to_torch,
     save_checkpoint,
     slice_v2_extras,
     v2_extras_np_to_torch,
 )
-from ltd2_rl.ppo import _select_device, evaluate_vs_model, evaluate_vs_platinum
+from ltd2_rl.ppo import (
+    _bootstrap_value_for_slot,
+    _select_device,
+    evaluate_vs_model,
+    evaluate_vs_platinum,
+)
 
 
 MASK_KEYS: tuple[str, ...] = (
@@ -120,6 +127,12 @@ def collect_root_snapshots(
     if opp_model is not None:
         opp_model.eval()
 
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (cfg.use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+
     for _step in range(cfg.max_collect_steps):
         if len(roots) >= cfg.num_roots:
             break
@@ -164,7 +177,7 @@ def collect_root_snapshots(
             idx_t = torch.as_tensor(pol_idx, device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
             sub_extras = slice_v2_extras(extras_t, idx_t)
-            with torch.inference_mode():
+            with torch.inference_mode(), amp_ctx:
                 at_t, a0_t, a1_t, _, _, _ = model.act(
                     obs_t[idx_t],
                     sub_masks,
@@ -182,7 +195,7 @@ def collect_root_snapshots(
             idx_t = torch.as_tensor(opp_idx, device=dev, dtype=torch.long)
             sub_masks = {k: v[idx_t] for k, v in masks_t.items()}
             sub_extras = slice_v2_extras(extras_t, idx_t)
-            with torch.inference_mode():
+            with torch.inference_mode(), amp_ctx:
                 at_t, a0_t, a1_t, _, _, _ = opp_model.act(
                     obs_t[idx_t],
                     sub_masks,
@@ -237,6 +250,12 @@ def search_and_extract_targets(
     model.eval()
     if opp_model is not None:
         opp_model.eval()
+
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (cfg.use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
 
     for r_start in range(0, len(roots), chunk_roots):
         chunk = roots[r_start : r_start + chunk_roots]
@@ -309,7 +328,7 @@ def search_and_extract_targets(
                 idx_t = torch.as_tensor(g_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
                 sub_e = slice_v2_extras(extras_t, idx_t)
-                with torch.inference_mode():
+                with torch.inference_mode(), amp_ctx:
                     at_t, a0_t, a1_t, _, _, _ = model.act(
                         obs_t[idx_t],
                         sub_m,
@@ -345,7 +364,7 @@ def search_and_extract_targets(
                     sub_m = dict(sub_m)
                     sub_m["action_types"] = at_override
 
-                with torch.inference_mode():
+                with torch.inference_mode(), amp_ctx:
                     at_t, a0_t, a1_t, _, _, _ = model.act(
                         obs_t[idx_t],
                         sub_m,
@@ -364,7 +383,7 @@ def search_and_extract_targets(
                 idx_t = torch.as_tensor(o_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
                 sub_e = slice_v2_extras(extras_t, idx_t)
-                with torch.inference_mode():
+                with torch.inference_mode(), amp_ctx:
                     at_t, a0_t, a1_t, _, _, _ = model.act(
                         obs_t[idx_t],
                         sub_m,
@@ -383,7 +402,7 @@ def search_and_extract_targets(
                 idx_t = torch.as_tensor(op_idx, device=dev, dtype=torch.long)
                 sub_m = {k: v[idx_t] for k, v in masks_t.items()}
                 sub_e = slice_v2_extras(extras_t, idx_t)
-                with torch.inference_mode():
+                with torch.inference_mode(), amp_ctx:
                     at_t, a0_t, a1_t, _, _, _ = opp_model.act(
                         obs_t[idx_t],
                         sub_m,
@@ -416,8 +435,9 @@ def search_and_extract_targets(
                 winner_b = np.where(newly_done, state["winners"], winner_b)
                 done_b |= newly_done
 
-        # Score leaf states: exact +/-1/0 on terminal games, else clipped critic V(s).
-        with torch.inference_mode():
+        # Score leaf states: exact +/-1/0 on terminal games, else clipped critic V(s)
+        # flipped into `root_slots`' team perspective.
+        with torch.inference_mode(), amp_ctx:
             leaf_vals = (
                 model.value(
                     torch.as_tensor(state["obs"], device=dev, dtype=torch.float32),
@@ -427,6 +447,7 @@ def search_and_extract_targets(
                 .cpu()
                 .numpy()
             )
+        leaf_slots = state["current_slots"]
         scores = np.empty(total_b, dtype=np.float32)
         for bi_i in range(total_b):
             if done_b[bi_i]:
@@ -440,7 +461,10 @@ def search_and_extract_targets(
                 else:
                     scores[bi_i] = -1.0
             else:
-                scores[bi_i] = float(np.clip(leaf_vals[bi_i], -1.0, 1.0))
+                v_root = _bootstrap_value_for_slot(
+                    float(leaf_vals[bi_i]), int(leaf_slots[bi_i]), int(root_slots[bi_i])
+                )
+                scores[bi_i] = float(np.clip(v_root, -1.0, 1.0))
 
         for ri in range(n_roots_chunk):
             evaluated_roots += 1
@@ -458,7 +482,7 @@ def search_and_extract_targets(
 
             improved_roots += 1
             margin_sum += margin
-            weight = 1.0 + max(0.0, margin)
+            weight = (1.0 + max(0.0, margin)) / max(1, len(tr))
 
             step_ids = np.asarray([item[0] for item in tr], dtype=np.int64)
             # Extract per-step slices for this winning branch.
@@ -654,6 +678,12 @@ def generate_search_shards(
             total_targets += int(info["num_samples"])
             shard_idx += 1
         remaining -= n_this
+        print(
+            f"[search-shards] shard={shard_idx} roots={total_eval_roots}/{cfg.num_roots} "
+            f"improved={total_improved} targets={total_targets} "
+            f"elapsed={time.perf_counter() - t0:.0f}s",
+            flush=True,
+        )
 
     manifest = {
         "mode": cfg.mode,
@@ -696,7 +726,12 @@ def train_from_shards(
         for p in anchor_model.parameters():
             p.requires_grad_(False)
 
-    opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=1e-4)
+    try:
+        opt = torch.optim.AdamW(
+            student.parameters(), lr=cfg.lr, weight_decay=1e-4, fused=(dev.type == "cuda")
+        )
+    except TypeError:
+        opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=1e-4)
     total_epochs = max(1, cfg.distill_epochs)
     epoch_losses: list[float] = []
     epoch_entropies: list[float] = []
@@ -765,6 +800,11 @@ def train_from_shards(
 
         epoch_losses.append(loss_sum / max(1, batches))
         epoch_entropies.append(ent_sum / max(1, batches))
+        print(
+            f"[train-shards] ep={ep}/{total_epochs} loss={epoch_losses[-1]:.4f} "
+            f"ent={epoch_entropies[-1]:.3f} elapsed={time.perf_counter() - t0:.0f}s",
+            flush=True,
+        )
 
     eval_vs_init: dict[str, Any] | None = None
     if cfg.eval_games > 0 and cfg.init_ckpt:
@@ -963,6 +1003,12 @@ class SoftDistillConfig:
     epochs_per_round: int = 2
     batch_size: int = 256
     lr: float = 3e-4
+    lr_end: float | None = None
+    init_ckpt: str | None = None
+    dagger_prob: float = 0.0
+    eval_every: int = 0
+    eval_games: int = 16
+    eval_seed: int = 5700
     value_coef: float = 0.5
     sub_nll_coef: float = 0.5
     max_grad_norm: float = 1.0
@@ -1011,36 +1057,44 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
         for p in teacher.parameters():
             p.requires_grad_(False)
 
-    bridge = ltd2_env_rs.EnvBridge(cfg.map_dir)
-    if cfg.student_arch == "v2":
-        pol_cfg = PolicyConfig.v2_from_bridge(
-            bridge,
-            hidden_dim=cfg.hidden_dim,
-            num_blocks=cfg.num_blocks,
-            spatial_channels=cfg.spatial_channels,
-            spatial_blocks=cfg.spatial_blocks,
-            unit_emb_dim=cfg.unit_emb_dim,
-            value_bins=cfg.value_bins,
-            aux_leak_head=cfg.aux_leak_head,
-            use_entity_transformer=cfg.use_entity_transformer,
-            entity_dim=cfg.entity_dim,
-            entity_layers=cfg.entity_layers,
-            entity_heads=cfg.entity_heads,
-            max_entities=cfg.max_entities,
-        )
+    if cfg.init_ckpt:
+        student, _ = load_checkpoint(cfg.init_ckpt, device=dev)
     else:
-        pol_cfg = PolicyConfig.from_bridge(
-            bridge,
-            hidden_dim=cfg.hidden_dim,
-            num_blocks=cfg.num_blocks,
-            use_spatial=True,
-            spatial_channels=cfg.spatial_channels,
-            arch_version="v1",
-            value_bins=cfg.value_bins,
-            aux_leak_head=cfg.aux_leak_head,
+        bridge = ltd2_env_rs.EnvBridge(cfg.map_dir)
+        if cfg.student_arch == "v2":
+            pol_cfg = PolicyConfig.v2_from_bridge(
+                bridge,
+                hidden_dim=cfg.hidden_dim,
+                num_blocks=cfg.num_blocks,
+                spatial_channels=cfg.spatial_channels,
+                spatial_blocks=cfg.spatial_blocks,
+                unit_emb_dim=cfg.unit_emb_dim,
+                value_bins=cfg.value_bins,
+                aux_leak_head=cfg.aux_leak_head,
+                use_entity_transformer=cfg.use_entity_transformer,
+                entity_dim=cfg.entity_dim,
+                entity_layers=cfg.entity_layers,
+                entity_heads=cfg.entity_heads,
+                max_entities=cfg.max_entities,
+            )
+        else:
+            pol_cfg = PolicyConfig.from_bridge(
+                bridge,
+                hidden_dim=cfg.hidden_dim,
+                num_blocks=cfg.num_blocks,
+                use_spatial=True,
+                spatial_channels=cfg.spatial_channels,
+                arch_version="v1",
+                value_bins=cfg.value_bins,
+                aux_leak_head=cfg.aux_leak_head,
+            )
+        student = Ltd2ActorCritic(pol_cfg).to(dev)
+    try:
+        opt = torch.optim.AdamW(
+            student.parameters(), lr=cfg.lr, weight_decay=1e-4, fused=(dev.type == "cuda")
         )
-    student = Ltd2ActorCritic(pol_cfg).to(dev)
-    opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=1e-4)
+    except TypeError:
+        opt = torch.optim.AdamW(student.parameters(), lr=cfg.lr, weight_decay=1e-4)
 
     vec = ltd2_env_rs.PyVecEnv(
         cfg.map_dir,
@@ -1056,12 +1110,26 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
         (1 if (i % 2 == 0) else -1) if rng.random() < cfg.platinum_prob else 0
         for i in range(cfg.num_envs)
     ]
+    env_dagger_side = [
+        (1 if (i % 2 == 0) else -1) if (is_platinum_teacher and rng.random() < cfg.dagger_prob) else 0
+        for i in range(cfg.num_envs)
+    ]
 
     round_logs: list[dict[str, Any]] = []
     stopped_early_entropy = False
     total_samples = 0
+    best_eval_plat_wr = -1.0
+    saved_any_ckpt = False
 
     for rnd in range(1, cfg.rounds + 1):
+        if cfg.lr_end is not None:
+            frac = 0.0 if cfg.rounds <= 1 else float(rnd - 1) / float(cfg.rounds - 1)
+            cur_lr = cfg.lr_end + 0.5 * (cfg.lr - cfg.lr_end) * (1.0 + math.cos(math.pi * frac))
+            for pg in opt.param_groups:
+                pg["lr"] = cur_lr
+        else:
+            cur_lr = cfg.lr
+
         obs_buf: list[np.ndarray] = []
         extra_buf: dict[str, list[np.ndarray]] = {k: [] for k in V2_EXTRA_KEYS}
         mask_buf: dict[str, list[np.ndarray]] = {k: [] for k in MASK_KEYS}
@@ -1073,6 +1141,7 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
         # Track buffered sample locations per env for terminal outcome backfilling (platinum mode).
         pending_ep_steps: list[list[tuple[int, int, bool]]] = [[] for _ in range(cfg.num_envs)]
 
+        student.eval()
         for _step in range(cfg.rollout_steps):
             obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
             extras_t = v2_extras_np_to_torch(state, dev)
@@ -1080,27 +1149,46 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
             slots = state["current_slots"]
 
             if is_platinum_teacher:
+                # Always record PlatinumBot's action as the supervised label.
                 p_at, p_a0, p_a1 = vec.platinum_actions()
                 at_np = np.asarray(p_at, dtype=np.uint8)
                 a0_np = np.asarray(p_a0, dtype=np.int32)
                 a1_np = np.asarray(p_a1, dtype=np.int32)
+                step_at_np = at_np.copy()
+                step_a0_np = a0_np.copy()
+                step_a1_np = a1_np.copy()
                 t_idx = np.arange(cfg.num_envs, dtype=np.int64)
+
+                # On DAgger envs, step the student's side using the student policy while still labeling with PlatinumBot.
+                if cfg.dagger_prob > 0.0:
+                    dag_mask = np.zeros(cfg.num_envs, dtype=bool)
+                    for i in range(cfg.num_envs):
+                        ds = env_dagger_side[i]
+                        if ds == 0:
+                            continue
+                        is_west = int(slots[i]) <= 4
+                        if (ds == 1 and is_west) or (ds == -1 and not is_west):
+                            dag_mask[i] = True
+                    if dag_mask.any():
+                        d_idx = np.flatnonzero(dag_mask)
+                        idx_t = torch.as_tensor(d_idx, device=dev, dtype=torch.long)
+                        sub_m = {k: v[idx_t] for k, v in masks_t.items()}
+                        sub_e = slice_v2_extras(extras_t, idx_t)
+                        with torch.inference_mode(), amp_ctx:
+                            st_at, st_a0, st_a1, _, _, _ = student.act(
+                                obs_t[idx_t],
+                                sub_m,
+                                deterministic=False,
+                                need_entropy=False,
+                                temperature=1.0,
+                                extras=sub_e,
+                            )
+                        st_cpu = torch.stack([st_at, st_a0, st_a1], dim=-1).cpu().numpy()
+                        step_at_np[d_idx] = st_cpu[:, 0].astype(np.uint8)
+                        step_a0_np[d_idx] = st_cpu[:, 1].astype(np.int32)
+                        step_a1_np[d_idx] = st_cpu[:, 2].astype(np.int32)
             else:
                 assert teacher is not None
-                with torch.inference_mode(), amp_ctx:
-                    at_t, a0_t, a1_t, _, _, _ = teacher.act(
-                        obs_t,
-                        masks_t,
-                        deterministic=False,
-                        need_entropy=False,
-                        temperature=cfg.teacher_temp,
-                        extras=extras_t,
-                    )
-                act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
-                at_np = act_cpu[:, 0].astype(np.uint8)
-                a0_np = act_cpu[:, 1].astype(np.int32)
-                a1_np = act_cpu[:, 2].astype(np.int32)
-
                 is_plat = np.zeros(cfg.num_envs, dtype=bool)
                 for i in range(cfg.num_envs):
                     ps = env_plat_side[i]
@@ -1110,6 +1198,32 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                     if (ps == 1 and not is_west) or (ps == -1 and is_west):
                         is_plat[i] = True
 
+                at_np = np.zeros(cfg.num_envs, dtype=np.uint8)
+                a0_np = np.zeros(cfg.num_envs, dtype=np.int32)
+                a1_np = np.zeros(cfg.num_envs, dtype=np.int32)
+
+                # Keep teacher-turn transitions for soft distillation; skip teacher.act on PlatinumBot turns.
+                t_idx = np.flatnonzero(~is_plat)
+                if len(t_idx) > 0:
+                    t_obs_t = torch.as_tensor(state["obs"][t_idx], device=dev, dtype=torch.float32)
+                    t_extras_np = {k: state[k][t_idx] for k in V2_EXTRA_KEYS if k in state}
+                    t_extras_t = v2_extras_np_to_torch(t_extras_np, dev)
+                    t_masks_np = {k: state[k][t_idx] for k in MASK_KEYS}
+                    t_masks_t = masks_np_to_torch(t_masks_np, dev)
+                    with torch.inference_mode(), amp_ctx:
+                        at_t, a0_t, a1_t, _, _, _ = teacher.act(
+                            t_obs_t,
+                            t_masks_t,
+                            deterministic=False,
+                            need_entropy=False,
+                            temperature=cfg.teacher_temp,
+                            extras=t_extras_t,
+                        )
+                    act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+                    at_np[t_idx] = act_cpu[:, 0].astype(np.uint8)
+                    a0_np[t_idx] = act_cpu[:, 1].astype(np.int32)
+                    a1_np[t_idx] = act_cpu[:, 2].astype(np.int32)
+
                 if is_plat.any():
                     p_at, p_a0, p_a1 = vec.platinum_actions()
                     p_idx = np.flatnonzero(is_plat)
@@ -1117,8 +1231,7 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                     a0_np[p_idx] = p_a0[p_idx]
                     a1_np[p_idx] = p_a1[p_idx]
 
-                # Keep teacher-turn transitions for soft distillation.
-                t_idx = np.flatnonzero(~is_plat)
+                step_at_np, step_a0_np, step_a1_np = at_np, a0_np, a1_np
 
             if len(t_idx) > 0:
                 chunk_idx = len(vt_buf)
@@ -1135,27 +1248,35 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                 vv_buf.append(np.zeros(len(t_idx), dtype=bool))
                 if is_platinum_teacher:
                     for pos, ei in enumerate(t_idx):
-                        pending_ep_steps[int(ei)].append((chunk_idx, pos, int(slots[ei]) <= 4))
+                        # Only fit critic on pure PlatinumBot games (skip DAgger envs).
+                        if env_dagger_side[int(ei)] == 0:
+                            pending_ep_steps[int(ei)].append((chunk_idx, pos, int(slots[ei]) <= 4))
 
-            state = vec.step_all(at_np, a0_np, a1_np)
+            state = vec.step_all(step_at_np, step_a0_np, step_a1_np)
             dones = state["dones"]
             winners = state["winners"] if is_platinum_teacher else None
             for i in range(cfg.num_envs):
                 if bool(dones[i]):
                     if is_platinum_teacher and winners is not None:
-                        w = int(winners[i])
-                        for c_idx, pos, is_west in pending_ep_steps[i]:
-                            if w == 0:
-                                vt_buf[c_idx][pos] = 0.0
-                            elif (w == 1) == is_west:
-                                vt_buf[c_idx][pos] = 1.0
-                            else:
-                                vt_buf[c_idx][pos] = -1.0
-                            vv_buf[c_idx][pos] = True
+                        if env_dagger_side[i] == 0:
+                            w = int(winners[i])
+                            for c_idx, pos, is_west in pending_ep_steps[i]:
+                                if w == 0:
+                                    vt_buf[c_idx][pos] = 0.0
+                                elif (w == 1) == is_west:
+                                    vt_buf[c_idx][pos] = 1.0
+                                else:
+                                    vt_buf[c_idx][pos] = -1.0
+                                vv_buf[c_idx][pos] = True
                         pending_ep_steps[i].clear()
                     env_plat_side[i] = (
                         (1 if ((i + rnd) % 2 == 0) else -1)
                         if rng.random() < cfg.platinum_prob
+                        else 0
+                    )
+                    env_dagger_side[i] = (
+                        (1 if ((i + rnd) % 2 == 0) else -1)
+                        if (is_platinum_teacher and rng.random() < cfg.dagger_prob)
                         else 0
                     )
 
@@ -1180,6 +1301,29 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
         vloss_sum = 0.0
         batches = 0
 
+        # Precompute frozen teacher soft targets once per round instead of every epoch.
+        t_at_probs_all: torch.Tensor | None = None
+        t_val_all: torch.Tensor | None = None
+        if not is_platinum_teacher and teacher is not None and n > 0:
+            tp_chunks: list[torch.Tensor] = []
+            tv_chunks: list[torch.Tensor] = []
+            t_chunk = 512
+            with torch.inference_mode(), amp_ctx:
+                for ts in range(0, n, t_chunk):
+                    te = min(n, ts + t_chunk)
+                    sl_idx = torch.arange(ts, te, device=dev)
+                    t_ex = slice_v2_extras(extras_all, sl_idx)
+                    t_h = teacher.encode(obs_all[ts:te], extras=t_ex)
+                    t_at_logits, _ = _safe_masked_logits(
+                        teacher.action_type_head(t_h),
+                        masks_all["action_types"][ts:te],
+                        temperature=cfg.teacher_temp,
+                    )
+                    tp_chunks.append(F.softmax(t_at_logits, dim=-1))
+                    tv_chunks.append(teacher.value_logits_to_scalar(teacher.value_head(t_h)))
+            t_at_probs_all = torch.cat(tp_chunks, dim=0)
+            t_val_all = torch.cat(tv_chunks, dim=0)
+
         for _ep in range(cfg.epochs_per_round):
             perm = torch.randperm(n, device=dev)
             for start in range(0, n, mb):
@@ -1202,7 +1346,6 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                             extras=mb_extras,
                         )
                     else:
-                        assert teacher is not None
                         loss, stats = student.soft_teacher_distillation_loss(
                             teacher=teacher,
                             obs=obs_all[idx],
@@ -1214,6 +1357,8 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                             value_coef=cfg.value_coef,
                             sub_nll_coef=cfg.sub_nll_coef,
                             extras=mb_extras,
+                            teacher_at_probs=(t_at_probs_all[idx] if t_at_probs_all is not None else None),
+                            teacher_val=(t_val_all[idx] if t_val_all is not None else None),
                         )
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite soft distillation loss at round {rnd}: {loss.item()}")
@@ -1227,17 +1372,43 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
                 batches += 1
 
         mean_ent = ent_sum / max(1, batches)
-        rec = {
+        rec: dict[str, Any] = {
             "round": rnd,
             "samples": n,
+            "lr": float(cur_lr),
             "loss": loss_sum / max(1, batches),
             "v_loss": vloss_sum / max(1, batches),
             "entropy": mean_ent,
         }
+        eval_str = ""
+        if cfg.eval_every > 0 and (rnd % cfg.eval_every == 0 or rnd == cfg.rounds):
+            ev = evaluate_vs_platinum(
+                student,
+                cfg.map_dir,
+                mode=cfg.mode,
+                games=cfg.eval_games,
+                device=str(dev),
+                max_waves=cfg.max_waves,
+                base_seed=cfg.eval_seed,
+                use_amp=cfg.use_amp,
+                num_threads=cfg.num_threads,
+            )
+            ewr = float(ev["win_rate"])
+            rec["eval_plat_wr"] = ewr
+            eval_str = f" eval_plat={ewr:.3f}"
+            if ewr >= best_eval_plat_wr:
+                best_eval_plat_wr = ewr
+                if cfg.out_ckpt:
+                    save_checkpoint(
+                        cfg.out_ckpt,
+                        student,
+                        extra={"soft_distill_best_round": rnd, "eval_plat_wr": ewr},
+                    )
+                    saved_any_ckpt = True
         round_logs.append(rec)
         print(
-            f"[soft-distill] round={rnd}/{cfg.rounds} samples={n} "
-            f"loss={rec['loss']:.4f} v_loss={rec['v_loss']:.4f} ent={mean_ent:.3f}",
+            f"[soft-distill] round={rnd}/{cfg.rounds} samples={n} lr={cur_lr:.2e} "
+            f"loss={rec['loss']:.4f} v_loss={rec['v_loss']:.4f} ent={mean_ent:.3f}{eval_str}",
             flush=True,
         )
         if cfg.min_entropy > 0.0 and mean_ent <= cfg.min_entropy:
@@ -1246,13 +1417,16 @@ def run_soft_distillation(cfg: SoftDistillConfig) -> tuple[Ltd2ActorCritic, dict
 
     summary = {
         "teacher_ckpt": cfg.teacher_ckpt,
+        "init_ckpt": cfg.init_ckpt,
         "student_arch": cfg.student_arch,
+        "dagger_prob": cfg.dagger_prob,
         "total_samples": total_samples,
         "rounds_completed": len(round_logs),
         "stopped_early_entropy": stopped_early_entropy,
+        "best_eval_plat_wr": best_eval_plat_wr if best_eval_plat_wr >= 0.0 else None,
         "round_logs": round_logs,
         "elapsed_secs": float(time.perf_counter() - t0),
     }
-    if cfg.out_ckpt:
+    if cfg.out_ckpt and not saved_any_ckpt:
         save_checkpoint(cfg.out_ckpt, student, extra={"soft_distill": summary})
     return student, summary
