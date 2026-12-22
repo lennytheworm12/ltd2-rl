@@ -100,3 +100,184 @@ def test_platinum_actions_legal_and_eval_and_ppo_smoke(tmp_path: Path) -> None:
     assert len(hist) == 2
     assert hist[-1]["eval_plat_wr"] is not None
     assert (run_dir / "checkpoints" / "best_vs_platinum.pt").exists()
+
+
+def test_dynamic_opponent_mix_adapts_to_ema_win_rates(tmp_path: Path) -> None:
+    from ltd2_rl.league import GOLD_OPPONENT
+
+    pool = OpponentPool(max_snapshots=4)
+    pool.add_snapshot("snap_1", tmp_path / "snap_1.pt")
+
+    # Regime 1: losing heavily to Gold, crushing snap_1 -> Gold should surge, Platinum stays 0, league shrinks.
+    pool.entries[GOLD_OPPONENT].ema_win_rate = 0.15
+    pool.entries[PLATINUM_OPPONENT].ema_win_rate = 0.10
+    pool.entries["snap_1"].ema_win_rate = 0.85
+    m1 = pool.compute_dynamic_mix(heuristic_prob=0.0)
+    assert abs(sum(m1.values()) - 1.0) < 1e-9
+    assert m1["gold"] > 0.65
+    assert m1["platinum"] == 0.0
+    assert m1["self_play"] >= 0.20 - 1e-9
+    assert m1["league"] < 0.08
+
+    # Regime 2: beating Gold (0.75) -> Platinum unlocks and exceeds Gold.
+    pool.entries[GOLD_OPPONENT].ema_win_rate = 0.75
+    pool.entries[PLATINUM_OPPONENT].ema_win_rate = 0.30
+    pool.entries["snap_1"].ema_win_rate = 0.50
+    m2 = pool.compute_dynamic_mix(heuristic_prob=0.0)
+    assert abs(sum(m2.values()) - 1.0) < 1e-9
+    assert m2["platinum"] > 0.25
+    assert m2["platinum"] > m2["gold"]
+    assert m2["self_play"] >= 0.20 - 1e-9
+
+    # Regime 3: record_match updates ema_win_rate directionally.
+    before = pool.entries[GOLD_OPPONENT].ema_win_rate
+    pool.record_match(GOLD_OPPONENT, 0.0)
+    assert pool.entries[GOLD_OPPONENT].ema_win_rate < before
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_critic_warmup_freezes_actor_and_trunk(tmp_path: Path) -> None:
+    import torch
+    from ltd2_rl.model import save_checkpoint
+
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg_m = PolicyConfig.from_bridge(bridge, hidden_dim=64, num_blocks=1, use_spatial=False)
+    init_m = Ltd2ActorCritic(cfg_m)
+    init_path = tmp_path / "init.pt"
+    save_checkpoint(init_path, init_m)
+    before_params = {k: v.detach().clone() for k, v in init_m.named_parameters()}
+
+    cfg = PPOConfig(
+        map_dir=str(MAP_DIR),
+        mode="2v2",
+        num_envs=4,
+        rollout_steps=32,
+        total_updates=1,
+        minibatch_size=32,
+        ppo_epochs=2,
+        max_waves=5,
+        hidden_dim=64,
+        num_blocks=1,
+        use_spatial=False,
+        init_ckpt=str(init_path),
+        critic_warmup_updates=1,
+        critic_warmup_lr=1e-3,
+        self_play_prob=1.0,
+        league_prob=0.0,
+        heuristic_prob=0.0,
+        eval_every=0,
+        snapshot_every=0,
+        log_every=1,
+        device="cpu",
+        num_threads=2,
+    )
+    trained, _ = train_ppo(cfg)
+    val_drift = 0.0
+    for k, p in trained.named_parameters():
+        d = (p.detach() - before_params[k]).abs().max().item()
+        if k.startswith(("value_head.", "aux_leak_head.")):
+            val_drift = max(val_drift, d)
+        else:
+            assert d == 0.0, f"actor/trunk param {k} drifted by {d} during critic warmup"
+    assert val_drift > 0.0, "value_head did not update during critic warmup"
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_full_action_kl_regularizes_subheads_and_drop_truncated(tmp_path: Path) -> None:
+    import copy
+    import torch
+    from ltd2_rl.model import masks_np_to_torch, save_checkpoint, v2_extras_np_to_torch
+
+    vec = ltd2_env_rs.PyVecEnv(str(MAP_DIR), mode="2v2", num_envs=4, base_seed=77, max_waves=5, num_threads=2)
+    st = vec.reset_all()
+    # Step a couple times until we have Build actions available.
+    pat, pa0, pa1 = vec.platinum_actions()
+    for _ in range(6):
+        pat, pa0, pa1 = vec.platinum_actions()
+        if (pat == 1).any():
+            break
+        st = vec.step_all(pat.astype(np.uint8), pa0, pa1)
+
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg_m = PolicyConfig.from_bridge(bridge, hidden_dim=64, num_blocks=1, use_spatial=False)
+    ref_m = Ltd2ActorCritic(cfg_m)
+    cur_m = copy.deepcopy(ref_m)
+    dev = torch.device("cpu")
+    obs_t = torch.as_tensor(st["obs"], dtype=torch.float32)
+    masks_t = masks_np_to_torch(st, dev)
+    extras_t = v2_extras_np_to_torch(st, dev)
+    at_t = torch.as_tensor(pat, dtype=torch.long)
+    a0_t = torch.as_tensor(pa0, dtype=torch.long)
+    a1_t = torch.as_tensor(pa1, dtype=torch.long)
+
+    with torch.no_grad():
+        ref_at_lp, ref_hv, ref_sub_lp = ref_m.ref_action_log_probs(
+            obs_t, masks_t, at_t, a0_t, a1_t, temperature=0.85, extras=extras_t
+        )
+
+    # Identical models -> exact 0 KL.
+    joint_lp0, _, _, _, _, at_raw0 = cur_m.evaluate_actions_rich(
+        obs_t, masks_t, at_t, a0_t, a1_t, temperature=0.85, extras=extras_t
+    )
+    kl0 = Ltd2ActorCritic.kl_full_action_from_eval(
+        at_raw0, joint_lp0, at_t, ref_at_lp, ref_sub_lp, masks_t["action_types"], ref_hv, temperature=0.85
+    )
+    assert float(kl0.item()) < 1e-6
+
+    # Perturb ONLY sub-heads (leave action_type_head identical) -> KL > 0 and sub-head grads flow.
+    torch.manual_seed(123)
+    with torch.no_grad():
+        for p in cur_m.build_fighter_head.parameters():
+            p.add_(torch.randn_like(p) * 0.5)
+        for p in cur_m.variant_head.parameters():
+            p.add_(torch.randn_like(p) * 0.5)
+        for p in cur_m.merc_head.parameters():
+            p.add_(torch.randn_like(p) * 0.5)
+    cur_m.zero_grad()
+    joint_lp1, _, _, _, _, at_raw1 = cur_m.evaluate_actions_rich(
+        obs_t, masks_t, at_t, a0_t, a1_t, temperature=0.85, extras=extras_t
+    )
+    kl1 = Ltd2ActorCritic.kl_full_action_from_eval(
+        at_raw1, joint_lp1, at_t, ref_at_lp, ref_sub_lp, masks_t["action_types"], ref_hv, temperature=0.85
+    )
+    assert float(kl1.item()) > 1e-4
+    kl1.backward()
+    sub_grad = sum(
+        p.grad.abs().sum().item()
+        for mod in (cur_m.build_fighter_head, cur_m.variant_head, cur_m.merc_head)
+        for p in mod.parameters()
+        if p.grad is not None
+    )
+    assert sub_grad > 0.0
+
+    # Smoke test drop_truncated=True in PPO.
+    init_path = tmp_path / "init_dt.pt"
+    save_checkpoint(init_path, ref_m)
+    cfg = PPOConfig(
+        map_dir=str(MAP_DIR),
+        mode="2v2",
+        num_envs=4,
+        rollout_steps=64,
+        total_updates=1,
+        minibatch_size=32,
+        ppo_epochs=1,
+        max_waves=3,
+        hidden_dim=64,
+        num_blocks=1,
+        use_spatial=False,
+        init_ckpt=str(init_path),
+        bc_kl_coef=0.02,
+        bc_kl_sub_weight=1.0,
+        drop_truncated=True,
+        self_play_prob=1.0,
+        league_prob=0.0,
+        heuristic_prob=0.0,
+        eval_every=0,
+        snapshot_every=0,
+        log_every=1,
+        device="cpu",
+        num_threads=2,
+    )
+    _, hist = train_ppo(cfg)
+    assert len(hist) == 1
+    assert hist[0]["samples"] > 0

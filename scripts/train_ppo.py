@@ -43,14 +43,41 @@ def main() -> None:
     )
     p.add_argument("--lr", type=float, default=3e-4)
     p.add_argument("--lr-end", type=float, default=None)
+    p.add_argument(
+        "--critic-warmup-updates",
+        type=int,
+        default=0,
+        help="Freeze actor and shared trunk for the first N updates so value_head warms up cleanly",
+    )
+    p.add_argument(
+        "--critic-warmup-lr",
+        type=float,
+        default=3e-4,
+        help="Learning rate for value_head during critic warmup",
+    )
     p.add_argument("--ent-coef", type=float, default=0.01)
     p.add_argument("--ent-coef-end", type=float, default=None)
+    p.add_argument("--sub-ent-weight", type=float, default=0.0, help="Sub-head entropy weight (default 0.0 to avoid multi-head bias)")
+    p.add_argument(
+        "--no-wave-step-weighting",
+        dest="wave_step_weighting",
+        action="store_false",
+        default=True,
+        help="Disable 1/steps_in_wave PPO sample weighting",
+    )
     p.add_argument("--minibatch-size", type=int, default=256)
     p.add_argument("--ppo-epochs", type=int, default=4)
     p.add_argument("--self-play-prob", type=float, default=0.50)
     p.add_argument("--league-prob", type=float, default=0.30)
     p.add_argument("--heuristic-prob", type=float, default=0.20)
+    p.add_argument("--gold-prob", type=float, default=0.0)
     p.add_argument("--platinum-prob", type=float, default=0.0)
+    p.add_argument(
+        "--dynamic-opponents",
+        action="store_true",
+        default=False,
+        help="Dynamically adapt GoldBot/PlatinumBot/league/self-play mix via rolling EMA PFSP",
+    )
     p.add_argument("--init", default=None, help="Optional initial BC/PPO checkpoint (.pt)")
     p.add_argument("--bc-kl", type=float, default=0.0, help="Initial KL penalty toward --init")
     p.add_argument("--bc-kl-end", type=float, default=0.0, help="Target KL penalty after decay")
@@ -59,6 +86,18 @@ def main() -> None:
         type=int,
         default=None,
         help="Linearly anneal --bc-kl down to --bc-kl-end by this update",
+    )
+    p.add_argument(
+        "--bc-kl-sub-weight",
+        type=float,
+        default=1.0,
+        help="Weight of sub-head k3 KL (build_fighter, build_cell, upgrade, merc, etc.) inside --bc-kl",
+    )
+    p.add_argument(
+        "--drop-truncated",
+        action="store_true",
+        default=False,
+        help="Train only on completed episodes with exact terminal outcomes (drops truncated rollout tails)",
     )
     p.add_argument("--temp-start", type=float, default=1.0)
     p.add_argument("--temp-end", type=float, default=1.0)
@@ -86,7 +125,9 @@ def main() -> None:
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--eval-games", type=int, default=16)
     p.add_argument("--snapshot-every", type=int, default=25)
+    p.add_argument("--save-latest-every", type=int, default=5, help="Save checkpoints/latest.pt every N updates")
     p.add_argument("--max-snapshots", type=int, default=12)
+    p.add_argument("--active-league-k", type=int, default=1, help="Number of active PFSP league snapshots per update")
     p.add_argument("--log-every", type=int, default=5)
     p.add_argument("--device", default="auto")
     p.add_argument("--threads", type=int, default=None, help="Cap Rust simulation worker threads")
@@ -111,7 +152,11 @@ def main() -> None:
         ppo_epochs=args.ppo_epochs,
         ent_coef=args.ent_coef,
         ent_coef_end=args.ent_coef_end,
+        sub_ent_weight=args.sub_ent_weight,
+        wave_step_weighting=args.wave_step_weighting,
         vf_coef=args.vf_coef,
+        critic_warmup_updates=args.critic_warmup_updates,
+        critic_warmup_lr=args.critic_warmup_lr,
         gamma=args.gamma,
         gae_lambda=args.gae_lambda,
         max_waves=args.max_waves,
@@ -136,10 +181,14 @@ def main() -> None:
         self_play_prob=args.self_play_prob,
         league_prob=args.league_prob,
         heuristic_prob=args.heuristic_prob,
+        gold_prob=args.gold_prob,
         platinum_prob=args.platinum_prob,
+        dynamic_opponents=args.dynamic_opponents,
         bc_kl_coef=args.bc_kl,
         bc_kl_end=args.bc_kl_end,
         bc_kl_decay_updates=args.bc_kl_decay_updates,
+        bc_kl_sub_weight=args.bc_kl_sub_weight,
+        drop_truncated=args.drop_truncated,
         temp_start=args.temp_start,
         temp_end=args.temp_end,
         peer_only_value_loss=args.peer_only_value_loss,
@@ -152,7 +201,9 @@ def main() -> None:
         eval_every=args.eval_every,
         eval_games=args.eval_games,
         snapshot_every=args.snapshot_every,
+        save_latest_every=args.save_latest_every,
         max_snapshots=args.max_snapshots,
+        active_league_k=args.active_league_k,
         log_every=args.log_every,
         device=args.device,
         use_amp=args.use_amp,

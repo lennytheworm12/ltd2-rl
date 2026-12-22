@@ -633,3 +633,188 @@ def test_balanced_factored_entropy_prevents_multihead_bonus_inflation() -> None:
     _compute_gae_segment(long_mc, 0.0, True, gamma=1.0, gae_lambda=1.0)
     assert abs(short_mc[0]["return"] - long_mc[0]["return"]) < 1e-6
     assert abs(short_mc[0]["return"] - (-1.0)) < 1e-6
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_ppo_wave_step_weighting_and_zero_sub_entropy() -> None:
+    from ltd2_rl.action_codec import ActionType
+    from ltd2_rl.ppo import _compute_gae_segment
+
+    # 1. Per-wave step weighting assigns total weight 1.0 to a 10-step wave and a 2-step wave.
+    tr = (
+        [{"wave": 1, "reward": 0.0, "value": 0.0} for _ in range(10)]
+        + [{"wave": 2, "reward": 0.0, "value": 0.0}, {"wave": 2, "reward": 1.0, "value": 0.0}]
+    )
+    _compute_gae_segment(tr, 0.0, True, gamma=1.0, gae_lambda=0.99, wave_step_weighting=True)
+    w1_sum = sum(s["sample_weight"] for s in tr if s["wave"] == 1)
+    w2_sum = sum(s["sample_weight"] for s in tr if s["wave"] == 2)
+    assert abs(w1_sum - 1.0) < 1e-6
+    assert abs(w2_sum - 1.0) < 1e-6
+    assert abs(tr[0]["sample_weight"] - 0.1) < 1e-6
+    assert abs(tr[-1]["sample_weight"] - 0.5) < 1e-6
+
+    _compute_gae_segment(tr, 0.0, True, gamma=1.0, gae_lambda=0.99, wave_step_weighting=False)
+    assert all(abs(s["sample_weight"] - 1.0) < 1e-6 for s in tr)
+
+    # 2. Weighted compute_value_loss matches manual weighted HL-Gauss CE (51 bins) and MSE (1 bin).
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg_51 = PolicyConfig.v2_from_bridge(
+        bridge,
+        hidden_dim=64,
+        num_blocks=1,
+        spatial_channels=16,
+        spatial_blocks=1,
+        value_bins=51,
+        use_entity_transformer=False,
+    )
+    m51 = Ltd2ActorCritic(cfg_51).eval()
+    v_raw_51 = torch.randn((4, 51), dtype=torch.float32)
+    targets = torch.tensor([-1.0, -0.25, 0.5, 1.0], dtype=torch.float32)
+    weights = torch.tensor([1.0, 2.0, 0.5, 4.0], dtype=torch.float32)
+    with torch.no_grad():
+        got_51 = m51.compute_value_loss(v_raw_51, targets, weights=weights)
+        probs = m51.hl_gauss_target_probs(targets)
+        per_ce = -(probs * torch.log_softmax(v_raw_51, dim=-1)).sum(dim=-1)
+        exp_51 = (per_ce * (weights / weights.sum())).sum()
+        assert torch.allclose(got_51, exp_51, atol=1e-6)
+
+    cfg_1 = PolicyConfig.from_bridge(
+        bridge, hidden_dim=64, num_blocks=1, use_spatial=False, value_bins=1
+    )
+    m1 = Ltd2ActorCritic(cfg_1).eval()
+    v_raw_1 = torch.randn((4, 1), dtype=torch.float32)
+    with torch.no_grad():
+        got_1 = m1.compute_value_loss(v_raw_1, targets, weights=weights)
+        per_mse = (v_raw_1.squeeze(-1) - targets).pow(2)
+        exp_1 = (per_mse * (weights / weights.sum())).sum()
+        assert torch.allclose(got_1, exp_1, atol=1e-6)
+
+    # 3. sub_ent_weight=0.0 produces identical entropy across PASS, BUILD, TRAIN_WORKER, and USE_TOWER_ABILITY.
+    bsz = 4
+    obs = torch.zeros((bsz, cfg_51.obs_dim), dtype=torch.float32)
+    vec = ltd2_env_rs.PyVecEnv(str(MAP_DIR), mode="2v2", num_envs=1, base_seed=7, max_waves=4, num_threads=1)
+    st0 = vec.reset_all()
+    base_masks = masks_np_to_torch(st0, torch.device("cpu"))
+    masks = {k: v.repeat(bsz, *([1] * (v.ndim - 1))).clone() for k, v in base_masks.items()}
+    masks["action_types"].zero_()
+    masks["action_types"][:, [ActionType.PASS, ActionType.BUILD, ActionType.TRAIN_WORKER, ActionType.USE_TOWER_ABILITY]] = True
+    masks["build_fighters"].fill_(True)
+    masks["build_cells"].fill_(True)
+    masks["tower_abilities"].zero_()
+    masks["tower_abilities"][:, :4, :6] = True
+    extras = {
+        "unit_id_grid": torch.zeros((bsz, 4, 14, 9), dtype=torch.long),
+        "buff_bits": torch.zeros((bsz, 4, 14, 9), dtype=torch.long),
+        "buff_stacks": torch.zeros((bsz, 4, 14, 9), dtype=torch.float32),
+        "wave_history": torch.zeros((bsz, 12, 16), dtype=torch.float32),
+        "live_combat": torch.zeros((bsz, 4, 4), dtype=torch.float32),
+        "tower_cells": torch.full((bsz, 64), -1, dtype=torch.long),
+    }
+    at = torch.tensor(
+        [ActionType.PASS, ActionType.BUILD, ActionType.TRAIN_WORKER, ActionType.USE_TOWER_ABILITY],
+        dtype=torch.long,
+    )
+    a0 = torch.zeros(bsz, dtype=torch.long)
+    a1 = torch.zeros(bsz, dtype=torch.long)
+    with torch.no_grad():
+        _, ent_zero, _, _, _, _ = m51.evaluate_actions_rich(
+            obs, masks, at, a0, a1, extras=extras, sub_ent_weight=0.0
+        )
+    assert torch.allclose(ent_zero, ent_zero[0].expand_as(ent_zero), atol=1e-6)
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_kl_from_logits_parity_and_save_latest_every(tmp_path: Path) -> None:
+    from ltd2_rl.model import _safe_masked_logits
+    from ltd2_rl.ppo import PPOConfig, train_ppo
+
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg = PolicyConfig.v2_from_bridge(
+        bridge,
+        hidden_dim=64,
+        num_blocks=1,
+        spatial_channels=16,
+        spatial_blocks=1,
+        value_bins=11,
+        use_entity_transformer=False,
+    )
+    torch.manual_seed(0)
+    student = Ltd2ActorCritic(cfg)
+    torch.manual_seed(1)
+    ref = Ltd2ActorCritic(cfg).eval()
+
+    bsz = 4
+    vec = ltd2_env_rs.PyVecEnv(str(MAP_DIR), mode="2v2", num_envs=bsz, base_seed=21, max_waves=4, num_threads=2)
+    st = vec.reset_all()
+    obs = torch.as_tensor(st["obs"], dtype=torch.float32)
+    masks = masks_np_to_torch(st, torch.device("cpu"))
+    extras = v2_extras_np_to_torch(st, torch.device("cpu"))
+    with torch.no_grad():
+        at, a0, a1, _, _, _ = ref.act(obs, masks, extras=extras)
+
+    # 1. kl_action_type_from_logits matches kl_action_type_to in value AND gradients.
+    student.zero_grad(set_to_none=True)
+    kl_ref = student.kl_action_type_to(ref, obs, masks, extras=extras)
+    kl_ref.backward()
+    grads_ref = {n: p.grad.clone() for n, p in student.named_parameters() if p.grad is not None}
+
+    student.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        ref_lp, has_v = ref.action_type_log_probs(obs, masks, extras=extras)
+    _, _, _, _, _, at_logits = student.evaluate_actions_rich(
+        obs, masks, at, a0, a1, extras=extras, sub_ent_weight=0.0
+    )
+    kl_fast = Ltd2ActorCritic.kl_action_type_from_logits(
+        at_logits, ref_lp, masks["action_types"], has_v
+    )
+    kl_fast.backward()
+    assert torch.allclose(kl_fast, kl_ref, atol=1e-6)
+    for n, g_ref in grads_ref.items():
+        g_fast = dict(student.named_parameters())[n].grad
+        assert g_fast is not None
+        assert torch.allclose(g_fast, g_ref, atol=1e-5), f"grad mismatch in {n}"
+
+    # 2. soft_teacher_distillation_loss with precomputed teacher targets matches inline.
+    with torch.no_grad():
+        loss_inline, _ = student.soft_teacher_distillation_loss(
+            ref, obs, masks, at, a0, a1, temperature=1.5, value_coef=0.5, sub_nll_coef=0.5, extras=extras
+        )
+        t_h = ref.encode(obs, extras=extras)
+        t_at_logits, _ = _safe_masked_logits(ref.action_type_head(t_h), masks["action_types"], temperature=1.5)
+        t_at_probs = torch.softmax(t_at_logits, dim=-1)
+        t_val = ref.value_logits_to_scalar(ref.value_head(t_h))
+        loss_cached, _ = student.soft_teacher_distillation_loss(
+            None, obs, masks, at, a0, a1, temperature=1.5, value_coef=0.5, sub_nll_coef=0.5, extras=extras,
+            teacher_at_probs=t_at_probs, teacher_val=t_val,
+        )
+    assert torch.allclose(loss_cached, loss_inline, atol=1e-5)
+
+    # 3. save_latest_every=2 writes checkpoints/latest.pt at update 2 without snap_upd_00002.pt.
+    run_dir = tmp_path / "ppo_latest"
+    ppo_cfg = PPOConfig(
+        map_dir=str(MAP_DIR),
+        mode="2v2",
+        num_envs=4,
+        rollout_steps=32,
+        total_updates=3,
+        minibatch_size=32,
+        ppo_epochs=1,
+        max_waves=4,
+        arch_version="v2",
+        hidden_dim=64,
+        num_blocks=1,
+        spatial_channels=16,
+        spatial_blocks=1,
+        value_bins=11,
+        use_entity_transformer=False,
+        run_dir=str(run_dir),
+        eval_every=0,
+        snapshot_every=10,
+        save_latest_every=2,
+        log_every=1,
+        num_threads=2,
+    )
+    train_ppo(ppo_cfg)
+    assert (run_dir / "checkpoints" / "latest.pt").exists()
+    assert not (run_dir / "checkpoints" / "snap_upd_00002.pt").exists()
+    assert (run_dir / "checkpoints" / "snap_upd_00003.pt").exists()
