@@ -1,9 +1,9 @@
-"""Interactive neural-network activation & decision visualizer for Legion TD 2 v2+ models.
+"""Interactive 3Blue1Brown-style neural-network visualizer for Legion TD 2 v2+ models.
 
-Records a real match from a trained `Ltd2ActorCritic` checkpoint (capturing live encoder
-activations, residual trunk layer groups, `_PlacedTowerEntityEncoder` multi-head attention
-weights, `14x9` `build_cell` probability heatmaps, action/sub-head policies, and 51-bin
-HL-Gauss critic distributions) and renders a zero-dependency interactive HTML viewer.
+Records a real match from a trained `Ltd2ActorCritic` checkpoint (capturing live economy &
+encoder inputs, all 5 residual trunk blocks, `_PlacedTowerEntityEncoder` multi-head
+attention weights, `14x9` `build_cell` probability heatmaps, action/sub-head policies,
+and 51-bin HL-Gauss critic distributions) and renders a zero-dependency interactive HTML viewer.
 """
 
 from __future__ import annotations
@@ -53,7 +53,11 @@ GRAPH_OUTPUT_ACTIONS: tuple[int, ...] = (
     int(ActionType.HIRE_MERC),
     int(ActionType.RESEARCH_KING),
     int(ActionType.USE_TOWER_ABILITY),
+    int(ActionType.CHOOSE_SPELL),
+    int(ActionType.SELL),
 )
+
+HIDDEN_NODES_PER_LAYER = 16
 
 
 def _pretty_unit(raw_id: str) -> str:
@@ -94,35 +98,53 @@ def _group_energy(vec: torch.Tensor, k: int) -> list[float]:
     return [round(float(v / scale), 3) for v in vals]
 
 
-def _compute_static_edge_weights(model: Ltd2ActorCritic) -> dict[str, list[list[float]]]:
-    """Extracts coarse signed connectivity matrices between visual graph layers from real weights."""
-    # Layer 0 (10 encoder nodes) -> Layer 1 (12 trunk mid nodes): derived from block projections
-    # Layer 1 (12 trunk mid) -> Layer 2 (12 fused h nodes): derived from final ResBlock weight
-    # Layer 2 (12 fused h) -> Layer 3 (8 output nodes: 7 actions + value): derived from action_type_head & value_head
-    def _pool_mat(mat: np.ndarray, out_k: int, in_k: int) -> list[list[float]]:
-        rows = np.array_split(mat, out_k, axis=0)
-        out = np.zeros((out_k, in_k), dtype=np.float32)
-        for r_i, r_chunk in enumerate(rows):
-            cols = np.array_split(r_chunk, in_k, axis=1)
-            for c_i, cell in enumerate(cols):
-                out[r_i, c_i] = float(cell.mean()) if cell.size else 0.0
-        scale = float(np.max(np.abs(out))) + 1e-6
-        return [[round(float(v / scale), 3) for v in row] for row in out]
+def _pool_mat(mat: np.ndarray, out_k: int, in_k: int) -> list[list[float]]:
+    rows = np.array_split(mat, out_k, axis=0)
+    out = np.zeros((out_k, in_k), dtype=np.float32)
+    for r_i, r_chunk in enumerate(rows):
+        cols = np.array_split(r_chunk, in_k, axis=1)
+        for c_i, cell in enumerate(cols):
+            out[r_i, c_i] = float(cell.mean()) if cell.size else 0.0
+    scale = float(np.max(np.abs(out))) + 1e-6
+    return [[round(float(v / scale), 3) for v in row] for row in out]
 
+
+def _compute_static_edge_weights(model: Ltd2ActorCritic) -> list[list[list[float]]]:
+    """Extracts per-layer signed connectivity matrices across all real ResBlocks + output heads."""
     hd = model.cfg.hidden_dim
-    # L0->L1: use first block's fc1 weight (hd, hd) pooled to (12, 10)
-    if len(model.blocks) > 0 and hasattr(model.blocks[0], "fc1"):
-        w01 = model.blocks[0].fc1.weight.detach().float().cpu().numpy()
-    else:
-        w01 = np.eye(hd, dtype=np.float32)
-    # L1->L2: use last block's fc2 weight pooled to (12, 12)
-    if len(model.blocks) > 0 and hasattr(model.blocks[-1], "fc2"):
-        w12 = model.blocks[-1].fc2.weight.detach().float().cpu().numpy()
-    else:
-        w12 = np.eye(hd, dtype=np.float32)
+    k_h = HIDDEN_NODES_PER_LAYER
+    mats: list[list[list[float]]] = []
 
-    # L2->L3: 7 selected action rows from action_type_head + 1 value row from value_head
-    at_w = model.action_type_head.weight.detach().float().cpu().numpy()  # (num_at, hd)
+    # Edge 0: Input (16: 8 Econ/State + 3 CNN + 3 Entity + 2 WaveHist) -> Block 0 (16)
+    if len(model.blocks) > 0 and hasattr(model.blocks[0], "fc1"):
+        w0 = model.blocks[0].fc1.weight.detach().float().cpu().numpy()
+    else:
+        w0 = np.eye(hd, dtype=np.float32)
+    mats.append(_pool_mat(w0, k_h, 16))
+
+    # Edges 1..N-1: ResBlock i -> ResBlock i+1 (effective fc2 @ fc1 projection per block)
+    num_blocks = max(1, len(model.blocks))
+    for bi in range(num_blocks - 1):
+        blk = model.blocks[bi + 1]
+        if hasattr(blk, "fc1") and hasattr(blk, "fc2"):
+            w_eff = (
+                blk.fc2.weight.detach().float().cpu().numpy()
+                @ blk.fc1.weight.detach().float().cpu().numpy()
+            )
+        else:
+            w_eff = np.eye(hd, dtype=np.float32)
+        mats.append(_pool_mat(w_eff, k_h, k_h))
+
+    # Penultimate edge: Last ResBlock -> Fused Trunk h (if >= 1 block)
+    last_blk = model.blocks[-1] if len(model.blocks) > 0 else None
+    if last_blk is not None and hasattr(last_blk, "fc2"):
+        wf = last_blk.fc2.weight.detach().float().cpu().numpy()
+    else:
+        wf = np.eye(hd, dtype=np.float32)
+    mats.append(_pool_mat(wf, k_h, k_h))
+
+    # Final edge: Fused Trunk h (16) -> 10 Decision Outputs (9 actions + Value V(s))
+    at_w = model.action_type_head.weight.detach().float().cpu().numpy()
     val_linears = [m for m in model.value_head.modules() if isinstance(m, torch.nn.Linear)]
     if len(val_linears) >= 2:
         v_w = (
@@ -138,13 +160,9 @@ def _compute_static_edge_weights(model: Ltd2ActorCritic) -> dict[str, list[list[
         v_row = (v_w * centers).mean(axis=0, keepdims=True)
     else:
         v_row = v_w[:1]
-    out_rows = np.concatenate([at_w[list(GRAPH_OUTPUT_ACTIONS)], v_row], axis=0)  # (8, hd)
-
-    return {
-        "w01": _pool_mat(w01, 12, 10),
-        "w12": _pool_mat(w12, 12, 12),
-        "w23": _pool_mat(out_rows, 8, 12),
-    }
+    out_rows = np.concatenate([at_w[list(GRAPH_OUTPUT_ACTIONS)], v_row], axis=0)  # (10, hd)
+    mats.append(_pool_mat(out_rows, len(GRAPH_OUTPUT_ACTIONS) + 1, k_h))
+    return mats
 
 
 @torch.no_grad()
@@ -153,18 +171,17 @@ def _forward_with_trace(
     obs_t: torch.Tensor,
     masks_t: dict[str, torch.Tensor],
     extras_t: dict[str, torch.Tensor],
+    econ_inputs: list[float],
     deterministic: bool = True,
 ) -> dict[str, Any]:
-    """Runs one forward pass capturing real layer activations, entity attention, heatmaps, and heads."""
-    # 1. Scalar trunk
+    """Runs one forward pass capturing all ResBlock activations, entity attention, heatmaps, and heads."""
     x = model.input_proj(obs_t)
-    scalar_in = x[0]
-    mid_idx = max(0, len(model.blocks) // 2 - 1)
-    mid_act = x[0]
-    for bi, blk in enumerate(model.blocks):
+    block_acts: list[list[float]] = []
+    for blk in model.blocks:
         x = blk(x)
-        if bi == mid_idx:
-            mid_act = x[0]
+        block_acts.append(_group_activations(x[0], HIDDEN_NODES_PER_LAYER))
+    if not block_acts:
+        block_acts.append(_group_activations(x[0], HIDDEN_NODES_PER_LAYER))
     h = F.silu(model.final_norm(x))
 
     uid = extras_t.get("unit_id_grid")
@@ -194,7 +211,6 @@ def _forward_with_trace(
             if need_ent:
                 spatial_global, cell_feats, cont, resolved_uid, uemb, buff_feats = out_sp
                 spatial_act = spatial_global[0]
-                # Run entity encoder manually to extract Layer-2 multi-head attention weights!
                 ee = model.entity_encoder
                 assert ee is not None
                 bsz = resolved_uid.shape[0]
@@ -255,17 +271,16 @@ def _forward_with_trace(
                 entity_act = ent_out[0]
                 h = h + spatial_global + ent_out
 
-                # Extract top Self-lane (lane 0) tower-to-tower attention arcs
                 if last_attn_w is not None and bool(any_valid[0].item()):
-                    w_mat = last_attn_w[0].float().cpu().numpy()  # (K, K)
+                    w_mat = last_attn_w[0].float().cpu().numpy()
                     s_idx = sel_idx[0].cpu().numpy()
                     s_val = valid[0].cpu().numpy()
-                    self_positions: list[tuple[int, int, int]] = []  # (token_i, row, col)
+                    self_positions: list[tuple[int, int, int]] = []
                     for ti in range(K):
                         if not s_val[ti]:
                             continue
                         flat = int(s_idx[ti])
-                        if flat < 126:  # lane 0 (Self)
+                        if flat < 126:
                             self_positions.append((ti, flat // 9, flat % 9))
                     pairs: list[tuple[float, int, int, int, int]] = []
                     for a_pos in range(len(self_positions)):
@@ -304,7 +319,6 @@ def _forward_with_trace(
         wave_act = wh_out[0]
         h = h + wh_out
 
-    # 2. Value head (51-bin HL-Gauss distribution + scalar expected value)
     v_raw = model.value_head(h)
     v_scalar = float(model.value_logits_to_scalar(v_raw)[0].item())
     if model.cfg.value_bins > 1:
@@ -313,7 +327,6 @@ def _forward_with_trace(
     else:
         v_bins = [round(v_scalar, 4)]
 
-    # 3. Action-type distribution + chosen action
     at_raw = model.action_type_head(h)
     at_logits, _ = _safe_masked_logits(at_raw, masks_t["action_types"], temperature=1.0)
     at_probs = F.softmax(at_logits[0], dim=-1).cpu().numpy()
@@ -323,7 +336,6 @@ def _forward_with_trace(
     else:
         chosen_at = int(torch.multinomial(F.softmax(at_logits[0], dim=-1), 1).item())
 
-    # 4. Sub-head details + build_cell 14x9 heatmap (computed whenever Build is legal!)
     chosen_a0 = 0
     chosen_a1 = 0
     sub_choices: list[dict[str, Any]] = []
@@ -443,18 +455,19 @@ def _forward_with_trace(
             if masks_t[mkey][0, ki]:
                 sub_choices.append({"kind": kind, "idx": int(ki), "p": round(float(kp[ki]), 4)})
 
-    # 5. Layer activations for visual neural-network graph (10 -> 12 -> 12 -> 8)
-    l0 = (
-        _group_energy(scalar_in, 2)
+    # Build full multi-layer activation stack:
+    # Input (16: 8 Econ/State + 3 CNN + 3 Entity + 2 WaveHist) -> ResBlock 1..N (16 each) -> Fused h (16) -> 10 Outputs
+    input_layer = (
+        econ_inputs
         + _group_energy(spatial_act, 3)
         + _group_energy(entity_act, 3)
         + _group_energy(wave_act, 2)
     )
-    l1 = _group_activations(mid_act, 12)
-    l2 = _group_activations(h[0], 12)
-    l3 = [round(float(at_probs[aid]), 4) for aid in GRAPH_OUTPUT_ACTIONS] + [
+    fused_layer = _group_activations(h[0], HIDDEN_NODES_PER_LAYER)
+    output_layer = [round(float(at_probs[aid]), 4) for aid in GRAPH_OUTPUT_ACTIONS] + [
         round(0.5 * (v_scalar + 1.0), 4)
     ]
+    all_layers = [input_layer, *block_acts, fused_layer, output_layer]
 
     at_policy = [
         {"id": int(i), "label": ACTION_LABELS.get(int(i), f"Act{i}"), "p": round(float(at_probs[i]), 4)}
@@ -473,7 +486,7 @@ def _forward_with_trace(
         "build_heatmap": build_heatmap,
         "heatmap_fighter_idx": heatmap_fighter_idx,
         "attn_arcs": attn_arcs,
-        "layers": {"l0": l0, "l1": l1, "l2": l2, "l3": l3},
+        "layers": all_layers,
     }
 
 
@@ -482,7 +495,7 @@ class VisualizerConfig:
     map_dir: str
     ckpt_path: str
     out_html: str
-    opponent: str = "platinum"  # "platinum" | "gold" | "heuristic" | "self"
+    opponent: str = "platinum"
     mode: str = "2v2"
     seed: int = 4242
     max_waves: int = 21
@@ -493,7 +506,7 @@ class VisualizerConfig:
 
 
 def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
-    """Plays a real game and records full neural-network telemetry for `focus_slot`."""
+    """Plays a real game and records full 7-layer neural-network telemetry for `focus_slot`."""
     dev = torch.device(
         ("cuda" if torch.cuda.is_available() else "cpu") if cfg.device == "auto" else cfg.device
     )
@@ -525,6 +538,18 @@ def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
         if kind == "tower_cell" and idx >= 0:
             return f"Tile (r{idx // 9}, c{idx % 9})"
         return f"{kind} #{idx}"
+
+    num_blocks = max(1, len(model.blocks))
+    layer_titles = (
+        ["Inputs (Econ + Enc)"]
+        + [f"ResBlk {i + 1}" for i in range(num_blocks)]
+        + ["Fused h", "Outputs"]
+    )
+    layer_dims = (
+        [f"{model.cfg.obs_dim}+sp"]
+        + [f"{model.cfg.hidden_dim}" for _ in range(num_blocks)]
+        + [f"{model.cfg.hidden_dim}", "Policy+V"]
+    )
 
     best_trace: dict[str, Any] | None = None
     tries = cfg.max_seed_tries if cfg.prefer_win else 1
@@ -559,22 +584,37 @@ def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
                 masks_t = masks_np_to_torch(st, dev)
                 extras_t = v2_extras_np_to_torch(st, dev)
                 if sl == cfg.focus_slot:
-                    tr = _forward_with_trace(model, obs_t, masks_t, extras_t, deterministic=True)
-                    at_i, a0_i, a1_i = tr["chosen"]
-
-                    # Decode live scalars from obs[0]
                     o = st["obs"][0]
                     ph_idx = int(np.argmax(o[1:5]))
                     phase_name = ("Build", "Combat", "Intermission", "Over")[ph_idx]
-                    own_king_hp = round(float(np.clip(o[7], 0.0, 1.0)) * 100.0, 1)
-                    opp_king_hp = round(float(np.clip(o[12], 0.0, 1.0)) * 100.0, 1)
+                    own_king_f = float(np.clip(o[7], 0.0, 1.0))
+                    opp_king_f = float(np.clip(o[12], 0.0, 1.0))
+                    own_king_hp = round(own_king_f * 100.0, 1)
+                    opp_king_hp = round(opp_king_f * 100.0, 1)
                     gold = int(round(float(o[self_off + 0]) * 500.0))
                     mythium = int(round(float(o[self_off + 1]) * 500.0))
+                    total_myth = int(round(float(o[self_off + 2]) * 2000.0))
                     workers = round(float(o[self_off + 3]) * 50.0, 1)
                     income = int(round(float(o[self_off + 4]) * 300.0))
                     fval = int(round(float(o[self_off + 5]) * 5000.0))
 
-                    # Build sparse tower lists for Lane 0 (Self) & Lane 2 (Target Enemy)
+                    # 8 normalized economy/game-state input activations in [0, 1]
+                    econ_inputs = [
+                        round(float(np.clip(gold / 400.0, 0.0, 1.0)), 3),
+                        round(float(np.clip(mythium / 200.0, 0.0, 1.0)), 3),
+                        round(float(np.clip(workers / 25.0, 0.0, 1.0)), 3),
+                        round(float(np.clip(income / 180.0, 0.0, 1.0)), 3),
+                        round(float(np.clip(fval / 3000.0, 0.0, 1.0)), 3),
+                        round(float(np.clip(w / 21.0, 0.0, 1.0)), 3),
+                        round(own_king_f, 3),
+                        round(opp_king_f, 3),
+                    ]
+
+                    tr = _forward_with_trace(
+                        model, obs_t, masks_t, extras_t, econ_inputs=econ_inputs, deterministic=True
+                    )
+                    at_i, a0_i, a1_i = tr["chosen"]
+
                     g_self = st["unit_id_grid"][0, 0]
                     g_enemy = st["unit_id_grid"][0, 2]
                     self_towers = []
@@ -596,7 +636,6 @@ def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
                                     {"r": r, "c": c, "name": _pretty_unit(raw_u), "short": _short_unit(raw_u)}
                                 )
 
-                    # Human-readable summary of chosen move
                     act_lbl = ACTION_LABELS.get(at_i, f"Act{at_i}")
                     chosen_cell: int | None = None
                     if at_i == ActionType.BUILD and 0 <= a0_i < len(fighters):
@@ -625,10 +664,7 @@ def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
                         desc = act_lbl
 
                     labeled_sub = [
-                        {
-                            "label": _name_for(sc["kind"], sc["idx"]),
-                            "p": sc["p"],
-                        }
+                        {"label": _name_for(sc["kind"], sc["idx"]), "p": sc["p"]}
                         for sc in tr["sub_choices"]
                     ]
                     hm_name = (
@@ -650,6 +686,7 @@ def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
                             "chosen_cell": chosen_cell,
                             "gold": gold,
                             "mythium": mythium,
+                            "total_myth": total_myth,
                             "workers": workers,
                             "income": income,
                             "fval": fval,
@@ -705,6 +742,11 @@ def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
                 "total_frames": len(frames),
                 "key_frames": sum(1 for f in frames if not f["is_pass"]),
                 "params_m": round(sum(p.numel() for p in model.parameters()) / 1e6, 2),
+                "num_blocks": num_blocks,
+                "hidden_dim": model.cfg.hidden_dim,
+                "layer_titles": layer_titles,
+                "layer_dims": layer_dims,
+                "output_action_ids": list(GRAPH_OUTPUT_ACTIONS),
                 "update": extra.get("update"),
                 "eval_plat_wr": extra.get("best_eval_plat_wr"),
             },
@@ -720,32 +762,32 @@ def record_nn_trace(cfg: VisualizerConfig) -> dict[str, Any]:
 
 
 def render_visualizer_html(trace: dict[str, Any]) -> str:
-    """Renders a self-contained interactive HTML5/SVG/Canvas neural-network visualizer."""
+    """Renders a self-contained 3Blue1Brown-style interactive HTML5/SVG/Canvas visualizer."""
     data_json = json.dumps(trace, separators=(",", ":"))
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Legion TD 2 Neural Network Live Visualizer</title>
+<title>Legion TD 2 — 3Blue1Brown Neural Network Visualizer</title>
 <style>
   :root {{
-    --bg: #070b14;
-    --panel: #0d1424;
-    --panel2: #121c33;
-    --border: #1e2d4a;
-    --text: #e2e8f0;
-    --muted: #8ca0bf;
-    --cyan: #38bdf8;
-    --teal: #2dd4bf;
-    --gold: #fbbf24;
-    --coral: #fb7185;
-    --violet: #a78bfa;
-    --green: #4ade80;
+    --bg: #04070e;
+    --panel: #0a101d;
+    --panel2: #10192b;
+    --border: #1b2842;
+    --text: #e6edf7;
+    --muted: #7f95b8;
+    --blue: #58c4dd;
+    --teal: #5cd0b3;
+    --gold: #f0c451;
+    --coral: #fc6255;
+    --violet: #b189c6;
+    --green: #83c167;
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   body {{
-    background: radial-gradient(circle at 20% 0%, #0f1b35 0%, var(--bg) 60%);
+    background: var(--bg);
     color: var(--text);
     font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     min-height: 100vh;
@@ -758,81 +800,69 @@ def render_visualizer_html(trace: dict[str, Any]) -> str:
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
-    padding: 12px 20px;
-    background: rgba(13, 20, 36, 0.92);
+    gap: 10px;
+    padding: 10px 18px;
+    background: #080d18;
     border-bottom: 1px solid var(--border);
-    backdrop-filter: blur(8px);
   }}
   .title-grp h1 {{
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 700;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.25px;
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
   }}
   .badge {{
     font-size: 11px;
     padding: 2px 8px;
     border-radius: 999px;
     font-weight: 600;
-    background: rgba(56, 189, 248, 0.14);
-    color: var(--cyan);
-    border: 1px solid rgba(56, 189, 248, 0.35);
+    background: rgba(88, 196, 221, 0.14);
+    color: var(--blue);
+    border: 1px solid rgba(88, 196, 221, 0.35);
   }}
-  .badge.win {{ background: rgba(74, 222, 128, 0.15); color: var(--green); border-color: rgba(74, 222, 128, 0.4); }}
-  .badge.loss {{ background: rgba(251, 113, 133, 0.15); color: var(--coral); border-color: rgba(251, 113, 133, 0.4); }}
-  .stats-strip {{
-    display: flex;
-    flex-wrap: wrap;
-    gap: 14px;
-    align-items: center;
-    font-size: 12px;
-  }}
+  .badge.win {{ background: rgba(131, 193, 103, 0.16); color: var(--green); border-color: rgba(131, 193, 103, 0.45); }}
+  .badge.loss {{ background: rgba(252, 98, 85, 0.16); color: var(--coral); border-color: rgba(252, 98, 85, 0.45); }}
+  .stats-strip {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; }}
   .stat-pill {{
     background: var(--panel2);
     border: 1px solid var(--border);
-    padding: 5px 10px;
-    border-radius: 8px;
+    padding: 4px 9px;
+    border-radius: 7px;
     display: flex;
     gap: 6px;
     align-items: center;
   }}
-  .stat-pill span.k {{ color: var(--muted); }}
+  .stat-pill span.k {{ color: var(--muted); font-size: 11px; }}
   .stat-pill span.v {{ font-weight: 700; font-variant-numeric: tabular-nums; }}
-  .king-bar {{
-    width: 68px; height: 7px; background: #1e293b; border-radius: 4px; overflow: hidden;
-  }}
+  .king-bar {{ width: 64px; height: 7px; background: #182235; border-radius: 4px; overflow: hidden; }}
   .king-fill {{ height: 100%; transition: width 0.2s ease; }}
   main {{
     flex: 1;
     display: grid;
-    grid-template-columns: 350px minmax(420px, 1fr) 330px;
-    gap: 14px;
-    padding: 14px 18px;
-    max-width: 1680px;
+    grid-template-columns: 326px minmax(580px, 1fr) 316px;
+    gap: 12px;
+    padding: 12px 16px;
+    max-width: 1860px;
     width: 100%;
     margin: 0 auto;
   }}
-  @media (max-width: 1220px) {{
-    main {{ grid-template-columns: 1fr; }}
-  }}
+  @media (max-width: 1280px) {{ main {{ grid-template-columns: 1fr; }} }}
   .card {{
-    background: rgba(13, 20, 36, 0.9);
+    background: var(--panel);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 12px 14px;
+    border-radius: 11px;
+    padding: 11px 13px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+    gap: 9px;
   }}
   .card-hdr {{
     display: flex;
     justify-content: space-between;
     align-items: center;
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 700;
     color: var(--muted);
     text-transform: uppercase;
@@ -840,39 +870,57 @@ def render_visualizer_html(trace: dict[str, Any]) -> str:
   }}
   .toggles {{ display: flex; gap: 8px; font-size: 11px; text-transform: none; letter-spacing: 0; }}
   .toggles label {{ display: flex; align-items: center; gap: 4px; cursor: pointer; color: var(--text); }}
-  #board-wrap {{ position: relative; width: 100%; }}
-  #board-svg {{ width: 100%; height: auto; display: block; border-radius: 8px; background: #080e1c; border: 1px solid #1b2844; }}
-  #nn-canvas {{ width: 100%; height: 470px; display: block; border-radius: 8px; background: radial-gradient(circle at 50% 50%, #0e1930 0%, #070b14 100%); border: 1px solid #1b2844; }}
+  #board-svg {{ width: 100%; height: auto; display: block; border-radius: 8px; background: #050912; border: 1px solid #162238; }}
+  #nn-canvas {{ width: 100%; height: 550px; display: block; border-radius: 8px; background: #03060c; border: 1px solid #162238; }}
+  .econ-grid {{
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 7px;
+  }}
+  .econ-box {{
+    background: #070d18;
+    border: 1px solid #17233a;
+    border-radius: 8px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }}
+  .econ-top {{ display: flex; justify-content: space-between; align-items: baseline; font-size: 11px; }}
+  .econ-top .ek {{ color: var(--muted); font-weight: 600; }}
+  .econ-top .ev {{ font-weight: 700; font-variant-numeric: tabular-nums; }}
+  .econ-bar {{ height: 4px; background: #142035; border-radius: 3px; overflow: hidden; }}
+  .econ-fill {{ height: 100%; border-radius: 3px; transition: width 0.16s ease; }}
   .decision-banner {{
-    background: linear-gradient(90deg, rgba(56, 189, 248, 0.16), rgba(167, 139, 250, 0.14));
-    border: 1px solid rgba(56, 189, 248, 0.35);
-    border-radius: 9px;
-    padding: 10px 14px;
+    background: linear-gradient(90deg, rgba(88, 196, 221, 0.14), rgba(240, 196, 81, 0.10));
+    border: 1px solid rgba(88, 196, 221, 0.35);
+    border-radius: 8px;
+    padding: 9px 13px;
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: 10px;
   }}
-  .decision-banner .move {{ font-size: 15px; font-weight: 700; color: #fff; }}
-  .decision-banner .conf {{ font-size: 12px; font-weight: 700; color: var(--cyan); font-variant-numeric: tabular-nums; }}
+  .decision-banner .move {{ font-size: 14px; font-weight: 700; color: #fff; }}
+  .decision-banner .conf {{ font-size: 12px; font-weight: 700; color: var(--gold); font-variant-numeric: tabular-nums; }}
   .bar-list {{ display: flex; flex-direction: column; gap: 6px; }}
-  .bar-row {{ display: grid; grid-template-columns: 96px 1fr 44px; align-items: center; gap: 8px; font-size: 12px; }}
+  .bar-row {{ display: grid; grid-template-columns: 92px 1fr 44px; align-items: center; gap: 7px; font-size: 12px; }}
   .bar-row .lbl {{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }}
-  .bar-track {{ height: 9px; background: #162138; border-radius: 5px; overflow: hidden; }}
-  .bar-fill {{ height: 100%; border-radius: 5px; transition: width 0.16s ease; }}
+  .bar-track {{ height: 8px; background: #131d31; border-radius: 4px; overflow: hidden; }}
+  .bar-fill {{ height: 100%; border-radius: 4px; transition: width 0.16s ease; }}
   .bar-pct {{ text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); font-size: 11px; }}
   .bar-row.top .lbl {{ color: #fff; font-weight: 700; }}
-  .bar-row.top .bar-pct {{ color: var(--cyan); font-weight: 700; }}
-  #value-svg, #timeline-svg {{ width: 100%; display: block; background: #080e1c; border: 1px solid #1b2844; border-radius: 8px; }}
+  .bar-row.top .bar-pct {{ color: var(--blue); font-weight: 700; }}
+  #value-svg, #timeline-svg {{ width: 100%; display: block; background: #050912; border: 1px solid #162238; border-radius: 8px; }}
   #timeline-svg {{ cursor: pointer; }}
   footer {{
-    background: rgba(13, 20, 36, 0.96);
+    background: #080d18;
     border-top: 1px solid var(--border);
-    padding: 10px 20px;
+    padding: 9px 18px;
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 12px;
+    gap: 11px;
   }}
   button {{
     background: var(--panel2);
@@ -884,9 +932,9 @@ def render_visualizer_html(trace: dict[str, Any]) -> str:
     font-weight: 600;
     cursor: pointer;
   }}
-  button:hover {{ border-color: var(--cyan); color: #fff; }}
-  button.primary {{ background: rgba(56, 189, 248, 0.18); border-color: var(--cyan); color: var(--cyan); }}
-  input[type="range"] {{ flex: 1; min-width: 180px; accent-color: var(--cyan); }}
+  button:hover {{ border-color: var(--blue); color: #fff; }}
+  button.primary {{ background: rgba(88, 196, 221, 0.18); border-color: var(--blue); color: var(--blue); }}
+  input[type="range"] {{ flex: 1; min-width: 180px; accent-color: var(--blue); }}
   select {{ background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 5px 8px; font-size: 12px; }}
   .legend {{ font-size: 11px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; }}
   .dot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 4px; }}
@@ -896,22 +944,20 @@ def render_visualizer_html(trace: dict[str, Any]) -> str:
 <header>
   <div class="title-grp">
     <h1>
-      <span>LTD2 v2+ Neural Network Brain</span>
+      <span>LTD2 v2+ Neural Network</span>
       <span class="badge" id="meta-ckpt"></span>
       <span class="badge" id="meta-result"></span>
     </h1>
   </div>
   <div class="stats-strip">
     <div class="stat-pill"><span class="k">Wave</span><span class="v" id="st-wave">-</span></div>
-    <div class="stat-pill"><span class="k">Gold</span><span class="v" style="color:var(--gold)" id="st-gold">-</span></div>
-    <div class="stat-pill"><span class="k">Mythium</span><span class="v" style="color:var(--violet)" id="st-myth">-</span></div>
-    <div class="stat-pill"><span class="k">Workers</span><span class="v" style="color:var(--teal)" id="st-wrk">-</span></div>
-    <div class="stat-pill"><span class="k">Value</span><span class="v" id="st-val">-</span></div>
     <div class="stat-pill">
       <span class="k">Our King</span>
       <div class="king-bar"><div class="king-fill" id="k-own" style="background:var(--green);width:100%"></div></div>
-      <span class="k" style="margin-left:4px">Enemy</span>
+      <span class="v" id="k-own-txt" style="font-size:11px">100%</span>
+      <span class="k" style="margin-left:5px">Enemy</span>
       <div class="king-bar"><div class="king-fill" id="k-opp" style="background:var(--coral);width:100%"></div></div>
+      <span class="v" id="k-opp-txt" style="font-size:11px">100%</span>
     </div>
   </div>
 </header>
@@ -922,46 +968,66 @@ def render_visualizer_html(trace: dict[str, Any]) -> str:
     <div class="card-hdr">
       <span id="board-title">Self Lane (14&times;9)</span>
       <div class="toggles">
-        <label><input type="checkbox" id="tog-heat" checked /> Heatmap</label>
-        <label><input type="checkbox" id="tog-attn" checked /> Attention</label>
+        <label><input type="checkbox" id="tog-heat" checked /> Heat</label>
+        <label><input type="checkbox" id="tog-attn" checked /> Attn</label>
         <label><input type="checkbox" id="tog-enemy" /> Enemy</label>
       </div>
     </div>
-    <div id="board-wrap">
-      <svg id="board-svg" viewBox="0 0 324 516"></svg>
-    </div>
+    <svg id="board-svg" viewBox="0 0 324 516"></svg>
     <div class="legend">
-      <span><i class="dot" style="background:#38bdf8"></i>Build Cell Heatmap</span>
-      <span><i class="dot" style="background:#fbbf24"></i>Transformer Attention</span>
-      <span><i class="dot" style="background:#4ade80"></i>Chosen Tile</span>
+      <span><i class="dot" style="background:#58c4dd"></i>Build Prob</span>
+      <span><i class="dot" style="background:#f0c451"></i>Tower Attn</span>
+      <span><i class="dot" style="background:#83c167"></i>Chosen</span>
     </div>
     <div style="font-size:11px;color:var(--muted)" id="heatmap-note"></div>
   </section>
 
-  <!-- CENTER: LIVE ANIMATED NEURAL NETWORK GRAPH -->
+  <!-- CENTER: 3BLUE1BROWN 7-LAYER NEURAL NETWORK + LIVE ECONOMY -->
   <section class="card">
     <div class="card-hdr">
-      <span>Live Network Activations &amp; Weighted Connections</span>
-      <span id="nn-arch-tag" style="color:var(--cyan)"></span>
+      <span>Deep Network Activations (3Blue1Brown Style)</span>
+      <span id="nn-arch-tag" style="color:var(--blue)"></span>
     </div>
+    <!-- Live Economy Telemetry Strip -->
+    <div class="econ-grid">
+      <div class="econ-box">
+        <div class="econ-top"><span class="ek">Gold</span><span class="ev" style="color:var(--gold)" id="ec-gold">0g</span></div>
+        <div class="econ-bar"><div class="econ-fill" id="eb-gold" style="background:var(--gold);width:0%"></div></div>
+      </div>
+      <div class="econ-box">
+        <div class="econ-top"><span class="ek">Mythium</span><span class="ev" style="color:var(--violet)" id="ec-myth">0</span></div>
+        <div class="econ-bar"><div class="econ-fill" id="eb-myth" style="background:var(--violet);width:0%"></div></div>
+      </div>
+      <div class="econ-box">
+        <div class="econ-top"><span class="ek">Workers / Inc</span><span class="ev" style="color:var(--teal)" id="ec-wrk">3 / 0</span></div>
+        <div class="econ-bar"><div class="econ-fill" id="eb-wrk" style="background:var(--teal);width:0%"></div></div>
+      </div>
+      <div class="econ-box">
+        <div class="econ-top"><span class="ek">Fighter Value</span><span class="ev" style="color:var(--blue)" id="ec-fval">0</span></div>
+        <div class="econ-bar"><div class="econ-fill" id="eb-fval" style="background:var(--blue);width:0%"></div></div>
+      </div>
+    </div>
+
     <canvas id="nn-canvas"></canvas>
+
     <div class="decision-banner">
       <div>
-        <div style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:0.6px">Chosen Decision</div>
+        <div style="font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:0.6px">Chosen Action</div>
         <div class="move" id="dec-move">-</div>
       </div>
       <div class="conf" id="dec-conf">-</div>
     </div>
     <div class="legend">
-      <span><i class="dot" style="background:#38bdf8"></i>Excitatory Signal (+)</span>
-      <span><i class="dot" style="background:#fb7185"></i>Inhibitory Signal (&minus;)</span>
-      <span><i class="dot" style="background:#fbbf24"></i>Winning Output Path</span>
+      <span><i class="dot" style="background:#ffffff"></i>Node Brightness = Activation</span>
+      <span><i class="dot" style="background:#58c4dd"></i>Positive Weight (+)</span>
+      <span><i class="dot" style="background:#fc6255"></i>Negative Weight (&minus;)</span>
+      <span><i class="dot" style="background:#f0c451"></i>Winning Output</span>
     </div>
   </section>
 
   <!-- RIGHT: POLICY HEADS + 51-BIN HL-GAUSS CRITIC -->
   <section class="card">
-    <div class="card-hdr"><span>Action-Type Policy Head</span><span id="frame-tag" style="color:var(--muted)"></span></div>
+    <div class="card-hdr"><span>Action-Type Policy</span><span id="frame-tag" style="color:var(--muted)"></span></div>
     <div class="bar-list" id="at-bars"></div>
 
     <div class="card-hdr" style="margin-top:6px"><span id="sub-title">Sub-Head Choices</span></div>
@@ -1004,8 +1070,11 @@ const META = TRACE.meta;
 const EDGES = TRACE.edges;
 const ALL_FRAMES = TRACE.frames;
 
-const L0_LABELS = ["Obs-1","Obs-2","CNN-1","CNN-2","CNN-3","Ent-1","Ent-2","Ent-3","Hist-1","Hist-2"];
-const L3_LABELS = ["Pass","Build","Upgrade","Worker","Merc","King","Ability","Win V(s)"];
+const INPUT_LABELS = [
+  "Gold","Mythium","Workers","Income","FighterVal","Wave","OurKing","OppKing",
+  "CNN-1","CNN-2","CNN-3","Entity-1","Entity-2","Entity-3","Hist-1","Hist-2"
+];
+const OUTPUT_LABELS = ["Pass","Build","Upgrade","Worker","Merc","King","Ability","Spell","Sell","Win V(s)"];
 
 let filtered = [];
 let curIdx = 0;
@@ -1030,7 +1099,7 @@ function initHeader() {{
   const res = document.getElementById("meta-result");
   res.textContent = `${{META.nn_won ? "VICTORY" : "DEFEAT"}} vs ${{META.opponent}} • W${{META.final_wave}} • Seed ${{META.seed}}`;
   res.classList.add(META.nn_won ? "win" : "loss");
-  document.getElementById("nn-arch-tag").textContent = `CNN + EntityTransf + 5x640 MLP`;
+  document.getElementById("nn-arch-tag").textContent = `${{META.layer_titles.length}} Layers • ${{META.num_blocks}}x${{META.hidden_dim}} Trunk • ${{META.params_m}}M Params`;
 }}
 
 function renderBoard(f) {{
@@ -1042,11 +1111,9 @@ function renderBoard(f) {{
 
   const cw = 34, ch = 33, ox = 9, oy = 26;
   let html = "";
-  // Front / Back banners
-  html += `<text x="162" y="16" text-anchor="middle" fill="#38bdf8" font-size="10" font-weight="700" letter-spacing="1.2">&#9660; FRONT — WAVE SPAWN (row 0) &#9660;</text>`;
-  html += `<text x="162" y="505" text-anchor="middle" fill="#fb7185" font-size="10" font-weight="700" letter-spacing="1.2">&#9650; BACK — KING SIDE (row 13) &#9650;</text>`;
+  html += `<text x="162" y="16" text-anchor="middle" fill="#58c4dd" font-size="10" font-weight="700" letter-spacing="1.2">&#9660; FRONT — WAVE SPAWN (row 0) &#9660;</text>`;
+  html += `<text x="162" y="505" text-anchor="middle" fill="#fc6255" font-size="10" font-weight="700" letter-spacing="1.2">&#9650; BACK — KING SIDE (row 13) &#9650;</text>`;
 
-  // Grid cells + heatmap
   const hm = (!showEnemy && showHeat) ? f.heatmap : null;
   let maxHm = 0.001;
   if (hm) {{ for (const p of hm) if (p > maxHm) maxHm = p; }}
@@ -1055,15 +1122,15 @@ function renderBoard(f) {{
     for (let c = 0; c < 9; c++) {{
       const x = ox + c * cw, y = oy + r * ch;
       const cellIdx = r * 9 + c;
-      let fill = "#0c1426";
-      let stroke = "#17233d";
+      let fill = "#0a101d";
+      let stroke = "#152137";
       let titleTxt = `r${{r}}, c${{c}}`;
       if (hm && hm[cellIdx] > 0.002) {{
         const norm = Math.pow(hm[cellIdx] / maxHm, 0.55);
-        const hue = 205 - norm * 165; // cyan -> gold -> magenta
+        const hue = 200 - norm * 155;
         const alpha = (0.14 + 0.68 * norm).toFixed(2);
-        fill = `hsla(${{hue.toFixed(0)}}, 92%, 56%, ${{alpha}})`;
-        stroke = `hsla(${{hue.toFixed(0)}}, 95%, 68%, 0.7)`;
+        fill = `hsla(${{hue.toFixed(0)}}, 85%, 56%, ${{alpha}})`;
+        stroke = `hsla(${{hue.toFixed(0)}}, 90%, 68%, 0.72)`;
         titleTxt += ` • Build prob: ${{(hm[cellIdx]*100).toFixed(1)}}%`;
       }}
       html += `<rect x="${{x+1}}" y="${{y+1}}" width="${{cw-2}}" height="${{ch-2}}" rx="4" fill="${{fill}}" stroke="${{stroke}}" stroke-width="1"><title>${{titleTxt}}</title></rect>`;
@@ -1073,25 +1140,22 @@ function renderBoard(f) {{
     }}
   }}
 
-  // Placed towers
   const towers = showEnemy ? f.enemy_towers : f.self_towers;
   for (const t of towers) {{
     const x = ox + t.c * cw, y = oy + t.r * ch;
     const isChosen = !showEnemy && f.chosen_cell === (t.r * 9 + t.c);
-    const fill = showEnemy ? "#3b1728" : "#152b4d";
-    const stroke = isChosen ? "#4ade80" : (showEnemy ? "#fb7185" : "#38bdf8");
+    const fill = showEnemy ? "#331420" : "#122642";
+    const stroke = isChosen ? "#83c167" : (showEnemy ? "#fc6255" : "#58c4dd");
     html += `<rect x="${{x+2}}" y="${{y+2}}" width="${{cw-4}}" height="${{ch-4}}" rx="5" fill="${{fill}}" stroke="${{stroke}}" stroke-width="${{isChosen ? 2.2 : 1.3}}"><title>${{t.name}} (r${{t.r}}, c${{t.c}})</title></rect>`;
     html += `<text x="${{x+cw/2}}" y="${{y+ch/2+3}}" text-anchor="middle" fill="#f8fafc" font-size="8" font-weight="700" pointer-events="none">${{t.short}}</text>`;
   }}
 
-  // Highlight newly chosen build cell
   if (!showEnemy && f.chosen_cell !== null && f.chosen_cell >= 0) {{
     const r = Math.floor(f.chosen_cell / 9), c = f.chosen_cell % 9;
     const x = ox + c * cw, y = oy + r * ch;
-    html += `<rect x="${{x+1}}" y="${{y+1}}" width="${{cw-2}}" height="${{ch-2}}" rx="5" fill="none" stroke="#4ade80" stroke-width="2.6" stroke-dasharray="4 2" />`;
+    html += `<rect x="${{x+1}}" y="${{y+1}}" width="${{cw-2}}" height="${{ch-2}}" rx="5" fill="none" stroke="#83c167" stroke-width="2.5" stroke-dasharray="4 2" />`;
   }}
 
-  // Entity Transformer attention arcs
   if (!showEnemy && showAttn && f.attn_arcs && f.attn_arcs.length) {{
     for (const a of f.attn_arcs) {{
       const x1 = ox + a.c1 * cw + cw / 2, y1 = oy + a.r1 * ch + ch / 2;
@@ -1099,14 +1163,14 @@ function renderBoard(f) {{
       const mx = (x1 + x2) / 2 + (y2 - y1) * 0.16;
       const my = (y1 + y2) / 2 - (x2 - x1) * 0.16;
       const op = (0.2 + 0.72 * a.w).toFixed(2);
-      const sw = (1.0 + 2.4 * a.w).toFixed(1);
-      html += `<path d="M ${{x1}} ${{y1}} Q ${{mx}} ${{my}} ${{x2}} ${{y2}}" fill="none" stroke="rgba(251,191,36,${{op}})" stroke-width="${{sw}}" stroke-linecap="round"><title>Entity Attention: ${{(a.raw*100).toFixed(1)}}%</title></path>`;
+      const sw = (1.0 + 2.3 * a.w).toFixed(1);
+      html += `<path d="M ${{x1}} ${{y1}} Q ${{mx}} ${{my}} ${{x2}} ${{y2}}" fill="none" stroke="rgba(240,196,81,${{op}})" stroke-width="${{sw}}" stroke-linecap="round"><title>Entity Attention: ${{(a.raw*100).toFixed(1)}}%</title></path>`;
     }}
   }}
   svg.innerHTML = html;
   document.getElementById("heatmap-note").textContent = f.heatmap
-    ? `Heatmap shows build_cell_head probabilities for top fighter: ${{f.heatmap_unit}}`
-    : `Build not legal on this step (Combat / insufficient gold).`;
+    ? `Heatmap: build_cell_head probabilities for ${{f.heatmap_unit}}`
+    : `Build not legal on this step.`;
 }}
 
 function renderBars(containerId, items, colorFn) {{
@@ -1151,18 +1215,18 @@ function renderValueCurve(f) {{
   svg.innerHTML = `
     <defs>
       <linearGradient id="vg" x1="0" x2="1" y1="0" y2="0">
-        <stop offset="0%" stop-color="#fb7185" stop-opacity="0.55"/>
-        <stop offset="50%" stop-color="#38bdf8" stop-opacity="0.45"/>
-        <stop offset="100%" stop-color="#4ade80" stop-opacity="0.65"/>
+        <stop offset="0%" stop-color="#fc6255" stop-opacity="0.55"/>
+        <stop offset="50%" stop-color="#58c4dd" stop-opacity="0.45"/>
+        <stop offset="100%" stop-color="#83c167" stop-opacity="0.65"/>
       </linearGradient>
     </defs>
-    <line x1="${{midX}}" y1="${{padT}}" x2="${{midX}}" y2="${{padT+uh}}" stroke="#263654" stroke-dasharray="3 3" />
+    <line x1="${{midX}}" y1="${{padT}}" x2="${{midX}}" y2="${{padT+uh}}" stroke="#23324d" stroke-dasharray="3 3" />
     <polygon points="${{area}}" fill="url(#vg)" />
-    <polyline points="${{pts.join(" ")}}" fill="none" stroke="#38bdf8" stroke-width="2" />
-    <line x1="${{vx.toFixed(1)}}" y1="${{padT-2}}" x2="${{vx.toFixed(1)}}" y2="${{padT+uh}}" stroke="#fbbf24" stroke-width="2" />
-    <text x="${{padL}}" y="${{H-6}}" fill="#fb7185" font-size="9">-1.0 Loss</text>
-    <text x="${{midX}}" y="${{H-6}}" text-anchor="middle" fill="#8ca0bf" font-size="9">0.0 Even</text>
-    <text x="${{W-padR}}" y="${{H-6}}" text-anchor="end" fill="#4ade80" font-size="9">+1.0 Win</text>
+    <polyline points="${{pts.join(" ")}}" fill="none" stroke="#58c4dd" stroke-width="2" />
+    <line x1="${{vx.toFixed(1)}}" y1="${{padT-2}}" x2="${{vx.toFixed(1)}}" y2="${{padT+uh}}" stroke="#f0c451" stroke-width="2" />
+    <text x="${{padL}}" y="${{H-6}}" fill="#fc6255" font-size="9">-1.0 Loss</text>
+    <text x="${{midX}}" y="${{H-6}}" text-anchor="middle" fill="#7f95b8" font-size="9">0.0 Even</text>
+    <text x="${{W-padR}}" y="${{H-6}}" text-anchor="end" fill="#83c167" font-size="9">+1.0 Win</text>
   `;
 }}
 
@@ -1180,10 +1244,10 @@ function renderTimeline() {{
   const cx = padX + (curIdx / Math.max(1, n - 1)) * uw;
   const cy = padY + uh * (1 - (filtered[curIdx].v_scalar + 1) / 2);
   svg.innerHTML = `
-    <line x1="${{padX}}" y1="${{H/2}}" x2="${{W-padX}}" y2="${{H/2}}" stroke="#243452" stroke-dasharray="3 3" />
-    <polyline points="${{pts.join(" ")}}" fill="none" stroke="#2dd4bf" stroke-width="1.8" />
-    <line x1="${{cx.toFixed(1)}}" y1="4" x2="${{cx.toFixed(1)}}" y2="${{H-4}}" stroke="#fbbf24" stroke-width="1.4" />
-    <circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="4" fill="#fbbf24" stroke="#070b14" stroke-width="1.5" />
+    <line x1="${{padX}}" y1="${{H/2}}" x2="${{W-padX}}" y2="${{H/2}}" stroke="#23324d" stroke-dasharray="3 3" />
+    <polyline points="${{pts.join(" ")}}" fill="none" stroke="#5cd0b3" stroke-width="1.8" />
+    <line x1="${{cx.toFixed(1)}}" y1="4" x2="${{cx.toFixed(1)}}" y2="${{H-4}}" stroke="#f0c451" stroke-width="1.4" />
+    <circle cx="${{cx.toFixed(1)}}" cy="${{cy.toFixed(1)}}" r="4" fill="#f0c451" stroke="#04070e" stroke-width="1.5" />
   `;
 }}
 
@@ -1199,125 +1263,171 @@ function drawNeuralGraph() {{
   const ctx = canvas.getContext("2d");
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   const W = rect.width, H = rect.height;
-  ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = "#03060c";
+  ctx.fillRect(0, 0, W, H);
   if (!currentFrame) return;
 
   const f = currentFrame;
-  const layers = [f.layers.l0, f.layers.l1, f.layers.l2, f.layers.l3];
-  const titles = ["Encoders (Obs/CNN/Ent/Hist)", "ResBlock Mid", "Fused Trunk h", "Decision Heads"];
-  const xs = [W * 0.14, W * 0.38, W * 0.62, W * 0.85];
+  const layers = f.layers;
+  const nL = layers.length;
+  const leftPad = 82, rightPad = 94, topPad = 36, botPad = 36;
+  const xs = [];
+  for (let li = 0; li < nL; li++) {{
+    xs.push(leftPad + (li / Math.max(1, nL - 1)) * (W - leftPad - rightPad));
+  }}
 
   function nodePos(li, ni) {{
     const count = layers[li].length;
-    const top = 42, bot = H - 24;
+    const span = H - topPad - botPad;
+    const margin = li === nL - 1 ? 38 : 4;
+    const top = topPad + margin, bot = H - botPad - margin;
     const step = count > 1 ? (bot - top) / (count - 1) : 0;
     return {{ x: xs[li], y: top + ni * step }};
   }}
 
-  // Layer headers
-  ctx.font = "600 10px Inter, sans-serif";
-  ctx.fillStyle = "#7c93b8";
-  ctx.textAlign = "center";
-  for (let li = 0; li < 4; li++) {{
-    ctx.fillText(titles[li], xs[li], 20);
-  }}
+  const winOutIdx = META.output_action_ids.indexOf(f.act_id);
 
-  // Draw weighted connections + animated pulses
-  const mats = [EDGES.w01, EDGES.w12, EDGES.w23];
-  const winOutIdx = [0, 2, 3, 6, 7, 8, 9].indexOf(f.act_id);
+  // Subtle 3Blue1Brown Econ vs Spatial bracket on the left input column
+  const pEconTop = nodePos(0, 0), pEconBot = nodePos(0, 7);
+  const pEncTop = nodePos(0, 8), pEncBot = nodePos(0, 15);
+  ctx.strokeStyle = "rgba(240, 196, 81, 0.35)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(10, pEconTop.y - 6); ctx.lineTo(6, pEconTop.y - 6); ctx.lineTo(6, pEconBot.y + 6); ctx.lineTo(10, pEconBot.y + 6);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(88, 196, 221, 0.35)";
+  ctx.beginPath();
+  ctx.moveTo(10, pEncTop.y - 6); ctx.lineTo(6, pEncTop.y - 6); ctx.lineTo(6, pEncBot.y + 6); ctx.lineTo(10, pEncBot.y + 6);
+  ctx.stroke();
 
-  for (let li = 0; li < 3; li++) {{
-    const mat = mats[li];
+  // 1. Dense 3Blue1Brown straight-line weighted web across all layers
+  for (let li = 0; li < nL - 1; li++) {{
+    const mat = EDGES[li];
     const src = layers[li];
     const dst = layers[li + 1];
+    if (!mat) continue;
     for (let j = 0; j < dst.length; j++) {{
       const p2 = nodePos(li + 1, j);
       for (let i = 0; i < src.length; i++) {{
         const w = mat[j][i];
+        const a = Math.abs(src[i]);
         const signal = src[i] * w;
         const mag = Math.abs(signal);
-        if (mag < 0.08) continue;
+        const isLastWin = (li === nL - 2 && j === winOutIdx);
+        // Subtle base web (3B1B style) + glowing active signals
+        if (mag < 0.04 && !isLastWin) {{
+          if ((i + j) % 3 !== 0) continue;
+          ctx.strokeStyle = "rgba(100, 125, 165, 0.045)";
+          ctx.lineWidth = 0.5;
+        }} else if (isLastWin && mag > 0.06) {{
+          const al = Math.min(0.92, 0.16 + mag * 1.1);
+          ctx.strokeStyle = `rgba(240, 196, 81, ${{al.toFixed(2)}})`;
+          ctx.lineWidth = 0.8 + mag * 1.8;
+        }} else {{
+          const al = Math.min(0.72, 0.04 + mag * 0.58 * (0.4 + 0.6 * a));
+          ctx.strokeStyle = w >= 0
+            ? `rgba(88, 196, 221, ${{al.toFixed(2)}})`
+            : `rgba(252, 98, 85, ${{al.toFixed(2)}})`;
+          ctx.lineWidth = 0.45 + mag * 1.25;
+        }}
         const p1 = nodePos(li, i);
-        const isWinEdge = (li === 2 && j === winOutIdx && mag > 0.14);
-        const alpha = Math.min(0.85, 0.08 + mag * (isWinEdge ? 1.15 : 0.65));
-        ctx.strokeStyle = isWinEdge
-          ? `rgba(251, 191, 36, ${{alpha.toFixed(2)}})`
-          : (signal >= 0
-              ? `rgba(56, 189, 248, ${{alpha.toFixed(2)}})`
-              : `rgba(251, 113, 133, ${{alpha.toFixed(2)}})` );
-        ctx.lineWidth = isWinEdge ? (1.2 + mag * 2.2) : (0.6 + mag * 1.4);
         ctx.beginPath();
-        const cx = (p1.x + p2.x) / 2;
         ctx.moveTo(p1.x, p1.y);
-        ctx.bezierCurveTo(cx, p1.y, cx, p2.y, p2.x, p2.y);
+        ctx.lineTo(p2.x, p2.y);
         ctx.stroke();
 
-        // Flowing pulse dot on strongest edges
-        if (mag > 0.34 || isWinEdge) {{
-          const t = (animPhase + (i * 0.17 + j * 0.23 + li * 0.31)) % 1.0;
-          const omt = 1 - t;
-          const bx = omt*omt*omt*p1.x + 3*omt*omt*t*cx + 3*omt*t*t*cx + t*t*t*p2.x;
-          const by = omt*omt*omt*p1.y + 3*omt*omt*t*p1.y + 3*omt*t*t*p2.y + t*t*t*p2.y;
-          ctx.fillStyle = isWinEdge ? "#fbbf24" : (signal >= 0 ? "#7dd3fc" : "#fda4af");
+        // Crisp flowing activation bead on top strongest pathways
+        if (mag > 0.42 || (isLastWin && mag > 0.22)) {{
+          const t = (animPhase + (i * 0.13 + j * 0.19 + li * 0.27)) % 1.0;
+          const bx = p1.x + (p2.x - p1.x) * t;
+          const by = p1.y + (p2.y - p1.y) * t;
+          ctx.fillStyle = isLastWin ? "#fef08a" : (w >= 0 ? "#a5f3fc" : "#fca5a5");
           ctx.beginPath();
-          ctx.arc(bx, by, isWinEdge ? 2.6 : 1.8, 0, Math.PI * 2);
+          ctx.arc(bx, by, isLastWin ? 2.1 : 1.4, 0, Math.PI * 2);
           ctx.fill();
         }}
       }}
     }}
   }}
 
-  // Draw nodes
-  for (let li = 0; li < 4; li++) {{
+  // 2. 3Blue1Brown crisp glowing circular neurons (dark core -> bright white fill by activation!)
+  for (let li = 0; li < nL; li++) {{
     const vals = layers[li];
     for (let i = 0; i < vals.length; i++) {{
       const p = nodePos(li, i);
       const v = vals[i];
       const mag = Math.min(1.0, Math.abs(v));
-      const isWinNode = (li === 3 && i === winOutIdx);
-      const r = li === 3 ? (8 + mag * 7) : (6 + mag * 4.5);
+      const isWinNode = (li === nL - 1 && i === winOutIdx);
+      const isValNode = (li === nL - 1 && i === vals.length - 1);
+      const r = li === nL - 1 ? 9.5 : 7.5;
 
-      // Glow
-      const grad = ctx.createRadialGradient(p.x, p.y, 1, p.x, p.y, r * 2.2);
-      const glowCol = isWinNode ? "rgba(251,191,36,0.55)"
-        : (v >= 0 ? `rgba(56,189,248,${{(0.15 + 0.45*mag).toFixed(2)}})` : `rgba(251,113,133,${{(0.15 + 0.45*mag).toFixed(2)}})`);
-      grad.addColorStop(0, glowCol);
-      grad.addColorStop(1, "rgba(0,0,0,0)");
-      ctx.fillStyle = grad;
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, r * 2.2, 0, Math.PI * 2);
-      ctx.fill();
+      // Subtle outer halo for bright neurons
+      if (mag > 0.25 || isWinNode) {{
+        const halo = ctx.createRadialGradient(p.x, p.y, r * 0.5, p.x, p.y, r * 2.4);
+        halo.addColorStop(0, isWinNode ? "rgba(240,196,81,0.55)" : `rgba(255,255,255,${{(0.22*mag).toFixed(2)}})`);
+        halo.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, r * 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }}
 
-      // Core circle
-      ctx.fillStyle = isWinNode ? "#fbbf24" : (v >= 0 ? "#0ea5e9" : "#e11d48");
-      ctx.globalAlpha = 0.25 + 0.75 * mag;
+      // Dark base circle
+      ctx.fillStyle = "#060b14";
       ctx.beginPath();
       ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
       ctx.fill();
-      ctx.globalAlpha = 1.0;
-      ctx.strokeStyle = isWinNode ? "#fef08a" : "#e2e8f0";
-      ctx.lineWidth = isWinNode ? 2.2 : 1.1;
+
+      // 3B1B grayscale/white activation fill inside the neuron (gold for chosen output, green/red tint for V)
+      if (isWinNode) {{
+        ctx.fillStyle = `rgba(240, 196, 81, ${{(0.35 + 0.65 * mag).toFixed(2)}})`;
+      }} else if (isValNode) {{
+        ctx.fillStyle = v >= 0.5 ? `rgba(131, 193, 103, ${{(0.25 + 0.75 * mag).toFixed(2)}})` : `rgba(252, 98, 85, ${{(0.25 + 0.75 * (1-v)).toFixed(2)}})`;
+      }} else {{
+        const lum = Math.round(20 + 235 * Math.pow(mag, 0.75));
+        ctx.fillStyle = `rgb(${{lum}},${{lum}},${{Math.min(255, lum + 12)}})`;
+      }}
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r - 1.1, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp 3B1B white/cyan border ring
+      ctx.strokeStyle = isWinNode ? "#fef08a" : (li === 0 && i < 8 ? "#f0c451" : (v >= 0 ? "#cbd5e1" : "#fc6255"));
+      ctx.lineWidth = isWinNode ? 2.0 : 1.15;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Labels on L0 and L3
+      // Input & Output labels
       if (li === 0) {{
         ctx.font = "600 10px Inter, sans-serif";
-        ctx.fillStyle = "#cbd5e1";
+        ctx.fillStyle = i < 8 ? "#f0c451" : "#93c5fd";
         ctx.textAlign = "right";
-        ctx.fillText(L0_LABELS[i], p.x - r - 6, p.y + 3);
-      }} else if (li === 3) {{
+        ctx.fillText(INPUT_LABELS[i], p.x - r - 6, p.y + 3.2);
+      }} else if (li === nL - 1) {{
         ctx.font = isWinNode ? "700 11px Inter, sans-serif" : "600 10px Inter, sans-serif";
         ctx.fillStyle = isWinNode ? "#fde047" : "#cbd5e1";
         ctx.textAlign = "left";
         const pct = Math.round(v * 100);
-        ctx.fillText(`${{L3_LABELS[i]}} ${{pct}}%`, p.x + r + 7, p.y + 3.5);
+        ctx.fillText(`${{OUTPUT_LABELS[i]}} ${{pct}}%`, p.x + r + 7, p.y + 3.5);
       }}
     }}
+  }}
+
+  // 3. Column Headers & Real Dimensions (bottom)
+  ctx.textAlign = "center";
+  for (let li = 0; li < nL; li++) {{
+    ctx.font = "700 10px Inter, sans-serif";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(META.layer_titles[li], xs[li], 18);
+    ctx.font = "500 9.5px ui-monospace, SFMono-Regular, monospace";
+    ctx.fillStyle = "#526585";
+    ctx.fillText(`(${{META.layer_dims[li]}})`, xs[li], H - 10);
   }}
 }}
 
 function animate() {{
-  animPhase = (animPhase + 0.012) % 1.0;
+  animPhase = (animPhase + 0.011) % 1.0;
   drawNeuralGraph();
   requestAnimationFrame(animate);
 }}
@@ -1328,12 +1438,20 @@ function renderFrame() {{
   currentFrame = f;
 
   document.getElementById("st-wave").textContent = `W${{f.wave}} (${{f.phase}})`;
-  document.getElementById("st-gold").textContent = `${{f.gold}}g`;
-  document.getElementById("st-myth").textContent = `${{f.mythium}}`;
-  document.getElementById("st-wrk").textContent = `${{f.workers}}`;
-  document.getElementById("st-val").textContent = `${{f.fval}}`;
   document.getElementById("k-own").style.width = `${{f.own_king}}%`;
+  document.getElementById("k-own-txt").textContent = `${{Math.round(f.own_king)}}%`;
   document.getElementById("k-opp").style.width = `${{f.opp_king}}%`;
+  document.getElementById("k-opp-txt").textContent = `${{Math.round(f.opp_king)}}%`;
+
+  // Economy strip
+  document.getElementById("ec-gold").textContent = `${{f.gold}}g`;
+  document.getElementById("eb-gold").style.width = `${{Math.min(100, (f.gold / 400) * 100)}}%`;
+  document.getElementById("ec-myth").textContent = `${{f.mythium}} (${{f.total_myth}})`;
+  document.getElementById("eb-myth").style.width = `${{Math.min(100, (f.mythium / 200) * 100)}}%`;
+  document.getElementById("ec-wrk").textContent = `${{f.workers}}w / +${{f.income}}`;
+  document.getElementById("eb-wrk").style.width = `${{Math.min(100, (f.workers / 25) * 100)}}%`;
+  document.getElementById("ec-fval").textContent = `${{f.fval}}`;
+  document.getElementById("eb-fval").style.width = `${{Math.min(100, (f.fval / 3000) * 100)}}%`;
 
   document.getElementById("dec-move").textContent = f.desc;
   const chosenProb = (f.at_policy.find(a => a.id === f.act_id)?.p || 0) * 100;
@@ -1345,8 +1463,8 @@ function renderFrame() {{
   document.getElementById("scrub-lbl").textContent = `${{curIdx + 1}} / ${{filtered.length}}`;
 
   renderBoard(f);
-  renderBars("at-bars", f.at_policy, (idx) => idx === 0 ? "#38bdf8" : "#475569");
-  renderBars("sub-bars", f.sub_choices, (idx) => idx === 0 ? "#a78bfa" : "#475569");
+  renderBars("at-bars", f.at_policy, (idx) => idx === 0 ? "#58c4dd" : "#3a4b68");
+  renderBars("sub-bars", f.sub_choices, (idx) => idx === 0 ? "#b189c6" : "#3a4b68");
   renderValueCurve(f);
   renderTimeline();
 }}
