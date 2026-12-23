@@ -110,6 +110,9 @@ class PPOConfig:
     log_every: int = 5
     use_amp: bool = False
     num_threads: int | None = None
+    async_rollout: bool = False
+    async_min_batch: int = 0
+    async_max_batch: int = 0
 
 
 def _select_device(device: str) -> torch.device:
@@ -408,18 +411,33 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         p_gold = cfg.gold_prob
         p_plat = cfg.platinum_prob
 
-    vec = ltd2_env_rs.PyVecEnv(
-        cfg.map_dir,
-        mode=cfg.mode,
-        num_envs=cfg.num_envs,
-        base_seed=cfg.base_seed + start_update * cfg.num_envs,
-        max_waves=cfg.max_waves,
-        king_hp_shaping_weight=cfg.king_hp_shaping_weight,
-        auto_reset=True,
-        num_threads=cfg.num_threads,
-    )
-
-    state = vec.reset_all()
+    vec: Any = None
+    async_vec: Any = None
+    state: dict[str, np.ndarray] | None = None
+    if cfg.async_rollout:
+        async_vec = ltd2_env_rs.PyAsyncVecEnv(
+            cfg.map_dir,
+            mode=cfg.mode,
+            num_envs=cfg.num_envs,
+            base_seed=cfg.base_seed + start_update * cfg.num_envs,
+            max_waves=cfg.max_waves,
+            king_hp_shaping_weight=cfg.king_hp_shaping_weight,
+            auto_reset=True,
+            num_threads=cfg.num_threads,
+        )
+        async_vec.reset_all()
+    else:
+        vec = ltd2_env_rs.PyVecEnv(
+            cfg.map_dir,
+            mode=cfg.mode,
+            num_envs=cfg.num_envs,
+            base_seed=cfg.base_seed + start_update * cfg.num_envs,
+            max_waves=cfg.max_waves,
+            king_hp_shaping_weight=cfg.king_hp_shaping_weight,
+            auto_reset=True,
+            num_threads=cfg.num_threads,
+        )
+        state = vec.reset_all()
     n_envs = cfg.num_envs
     mask_keys = (
         "action_types",
@@ -530,57 +548,147 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         ep_waves_sum = 0
         action_counts = np.zeros(len(ActionType), dtype=np.int64)
         enemy_target_map = _ENEMY_TARGET_2V2 if cfg.mode == "2v2" else _ENEMY_TARGET_1V1
-        last_seen_wave = [
-            int(state["last_completed_waves"][i]) if "last_completed_waves" in state else 0
-            for i in range(n_envs)
-        ]
+        if state is not None and "last_completed_waves" in state:
+            last_seen_wave = [int(state["last_completed_waves"][i]) for i in range(n_envs)]
+        else:
+            last_seen_wave = [0 for _ in range(n_envs)]
+        rollout_obs_dtype = torch.bfloat16 if (cfg.use_amp and dev.type == "cuda") else torch.float32
 
-        model.eval()
-        for _step in range(cfg.rollout_steps):
-            step_idx = len(rollout_states)
-            rollout_states.append(state)
-            obs_np = state["obs"]
-            slots_np = state["current_slots"]
-            waves_np = state["waves"]
+        def _credit_batch_outcomes(
+            b_state: dict[str, np.ndarray],
+            b_env_ids: np.ndarray,
+            b_has_step: np.ndarray | None = None,
+        ) -> None:
+            nonlocal ep_finished, ep_waves_sum
+            rewards_by_slot = b_state["rewards_by_slot"]
+            dones = b_state["dones"]
+            winners = b_state["winners"]
+            term_waves = b_state["terminal_waves"]
+            completed_waves = b_state.get("last_completed_waves")
+            wave_leaks = b_state.get("last_wave_leaks")
 
-            use_heur = np.zeros(n_envs, dtype=bool)
-            use_gold = np.zeros(n_envs, dtype=bool)
-            use_plat = np.zeros(n_envs, dtype=bool)
+            for pos in range(len(b_env_ids)):
+                if b_has_step is not None and not bool(b_has_step[pos]):
+                    if completed_waves is not None:
+                        last_seen_wave[int(b_env_ids[pos])] = int(completed_waves[pos])
+                    continue
+                ei = int(b_env_ids[pos])
+                for slot, rec in pending[ei].items():
+                    rec["reward"] += float(rewards_by_slot[pos, slot])
+
+                if completed_waves is not None and wave_leaks is not None:
+                    cw = int(completed_waves[pos])
+                    if cw > last_seen_wave[ei]:
+                        last_seen_wave[ei] = cw
+                        leaks_i = wave_leaks[pos]
+
+                        def _label_rec(r: dict[str, Any]) -> None:
+                            if r["aux_leak"] is None and r["wave"] == cw:
+                                sl = int(r["slot"])
+                                esl = enemy_target_map.get(sl)
+                                if esl is not None and leaks_i[sl] >= 0.0 and leaks_i[esl] >= 0.0:
+                                    r["aux_leak"] = (float(leaks_i[sl]), float(leaks_i[esl]))
+
+                        for rec in pending[ei].values():
+                            _label_rec(rec)
+                        for (t_ei, _sl), tr in active_traces.items():
+                            if t_ei == ei:
+                                for rec in tr:
+                                    _label_rec(rec)
+
+                if bool(dones[pos]):
+                    last_seen_wave[ei] = 0
+                    ep_finished += 1
+                    ep_waves_sum += int(term_waves[pos])
+                    mkind, opp_side, opp_name = env_match[ei]
+                    if mkind in ("heuristic", "gold", "platinum", "league"):
+                        w = int(winners[pos])
+                        learner_west = opp_side == 1
+                        if w == 0:
+                            score = 0.5
+                        elif (w == 1 and learner_west) or (w == -1 and not learner_west):
+                            score = 1.0
+                        else:
+                            score = 0.0
+                        pool.record_match(opp_name, score)
+
+                    for slot, rec in pending[ei].items():
+                        tr = active_traces.pop((ei, slot), [])
+                        tr.append(rec)
+                        _compute_gae_segment(
+                            tr, 0.0, True, cfg.gamma, cfg.gae_lambda,
+                            wave_step_weighting=cfg.wave_step_weighting,
+                        )
+                        finished_samples.extend(tr)
+                    pending[ei].clear()
+                    for (t_ei, sl) in [k for k in active_traces if k[0] == ei]:
+                        tr = active_traces.pop((t_ei, sl))
+                        _compute_gae_segment(
+                            tr, 0.0, True, cfg.gamma, cfg.gae_lambda,
+                            wave_step_weighting=cfg.wave_step_weighting,
+                        )
+                        finished_samples.extend(tr)
+                    env_match[ei] = _sample_env_opponent(
+                        rng,
+                        pool,
+                        p_self,
+                        p_league,
+                        p_heur,
+                        ei,
+                        upd,
+                        active_snaps=active_snaps,
+                        p_plat=p_plat,
+                        p_gold=p_gold,
+                    )
+
+        def _select_batch_actions(
+            b_state: dict[str, np.ndarray],
+            b_env_ids: np.ndarray,
+            is_async: bool,
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            obs_np = b_state["obs"]
+            slots_np = b_state["current_slots"]
+            waves_np = b_state["waves"]
+            b = len(b_env_ids)
+
+            use_heur = np.zeros(b, dtype=bool)
+            use_gold = np.zeros(b, dtype=bool)
+            use_plat = np.zeros(b, dtype=bool)
             league_indices: dict[str, list[int]] = {}
-            is_opp_turn = np.zeros(n_envs, dtype=bool)
+            is_opp_turn = np.zeros(b, dtype=bool)
 
-            for i in range(n_envs):
-                mkind, opp_side, opp_name = env_match[i]
+            for pos in range(b):
+                ei = int(b_env_ids[pos])
+                mkind, opp_side, opp_name = env_match[ei]
                 if mkind == "self_play":
                     continue
-                is_west = int(slots_np[i]) <= 4
+                is_west = int(slots_np[pos]) <= 4
                 if (opp_side == 1 and not is_west) or (opp_side == -1 and is_west):
-                    is_opp_turn[i] = True
+                    is_opp_turn[pos] = True
                     if mkind == "heuristic":
-                        use_heur[i] = True
+                        use_heur[pos] = True
                     elif mkind == "gold":
-                        use_gold[i] = True
+                        use_gold[pos] = True
                     elif mkind == "platinum":
-                        use_plat[i] = True
+                        use_plat[pos] = True
                     else:
-                        league_indices.setdefault(opp_name, []).append(i)
+                        league_indices.setdefault(opp_name, []).append(pos)
 
-            at_np = np.zeros(n_envs, dtype=np.uint8)
-            a0_np = np.zeros(n_envs, dtype=np.int32)
-            a1_np = np.zeros(n_envs, dtype=np.int32)
-            lp_np = np.zeros(n_envs, dtype=np.float32)
-            val_np = np.zeros(n_envs, dtype=np.float32)
+            at_np = np.zeros(b, dtype=np.uint8)
+            a0_np = np.zeros(b, dtype=np.int32)
+            a1_np = np.zeros(b, dtype=np.int32)
+            lp_np = np.zeros(b, dtype=np.float32)
+            val_np = np.zeros(b, dtype=np.float32)
 
             # Only transfer and run learner inference on learner-controlled turns.
-            rollout_obs_dtype = torch.bfloat16 if (cfg.use_amp and dev.type == "cuda") else torch.float32
-            learner_idx = np.flatnonzero(~is_opp_turn)
-            if len(learner_idx) > 0:
-                l_obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[learner_idx])).to(
+            learner_pos = np.flatnonzero(~is_opp_turn)
+            if len(learner_pos) > 0:
+                l_obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[learner_pos])).to(
                     device=dev, dtype=rollout_obs_dtype, non_blocking=True
                 )
-                l_extras_np = {k: state[k][learner_idx] for k in V2_EXTRA_KEYS if k in state}
+                l_extras_np = {k: b_state[k][learner_pos] for k in V2_EXTRA_KEYS if k in b_state}
                 l_extras_t = v2_extras_np_to_torch(l_extras_np, dev)
-                l_masks_t = LazyMaskProvider(state, learner_idx, dev)
+                l_masks_t = LazyMaskProvider(b_state, learner_pos, dev)
                 with torch.inference_mode(), amp_ctx:
                     at_t, a0_t, a1_t, lp_t, _ent_t, val_t = model.act(
                         l_obs_t,
@@ -592,47 +700,62 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     )
                 act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
                 meta_cpu = torch.stack([lp_t, val_t], dim=-1).cpu().numpy()
-                at_np[learner_idx] = act_cpu[:, 0].astype(np.uint8)
-                a0_np[learner_idx] = act_cpu[:, 1].astype(np.int32)
-                a1_np[learner_idx] = act_cpu[:, 2].astype(np.int32)
-                lp_np[learner_idx] = meta_cpu[:, 0]
-                val_np[learner_idx] = meta_cpu[:, 1]
+                at_np[learner_pos] = act_cpu[:, 0].astype(np.uint8)
+                a0_np[learner_pos] = act_cpu[:, 1].astype(np.int32)
+                a1_np[learner_pos] = act_cpu[:, 2].astype(np.int32)
+                lp_np[learner_pos] = meta_cpu[:, 0]
+                val_np[learner_pos] = meta_cpu[:, 1]
 
             if use_heur.any():
-                h_at, h_a0, h_a1 = vec.heuristic_actions()
-                for i in range(n_envs):
-                    if use_heur[i]:
-                        at_np[i] = h_at[i]
-                        a0_np[i] = h_a0[i]
-                        a1_np[i] = h_a1[i]
+                if is_async:
+                    h_pos = np.flatnonzero(use_heur)
+                    h_at, h_a0, h_a1 = async_vec.heuristic_actions_for(b_env_ids[h_pos])
+                    at_np[h_pos] = h_at
+                    a0_np[h_pos] = h_a0
+                    a1_np[h_pos] = h_a1
+                else:
+                    h_at, h_a0, h_a1 = vec.heuristic_actions()
+                    at_np[use_heur] = h_at[use_heur]
+                    a0_np[use_heur] = h_a0[use_heur]
+                    a1_np[use_heur] = h_a1[use_heur]
 
             if use_gold.any():
-                g_at, g_a0, g_a1 = vec.gold_actions()
-                for i in range(n_envs):
-                    if use_gold[i]:
-                        at_np[i] = g_at[i]
-                        a0_np[i] = g_a0[i]
-                        a1_np[i] = g_a1[i]
+                if is_async:
+                    g_pos = np.flatnonzero(use_gold)
+                    g_at, g_a0, g_a1 = async_vec.gold_actions_for(b_env_ids[g_pos])
+                    at_np[g_pos] = g_at
+                    a0_np[g_pos] = g_a0
+                    a1_np[g_pos] = g_a1
+                else:
+                    g_at, g_a0, g_a1 = vec.gold_actions()
+                    at_np[use_gold] = g_at[use_gold]
+                    a0_np[use_gold] = g_a0[use_gold]
+                    a1_np[use_gold] = g_a1[use_gold]
 
             if use_plat.any():
-                p_at, p_a0, p_a1 = vec.platinum_actions()
-                for i in range(n_envs):
-                    if use_plat[i]:
-                        at_np[i] = p_at[i]
-                        a0_np[i] = p_a0[i]
-                        a1_np[i] = p_a1[i]
+                if is_async:
+                    p_pos = np.flatnonzero(use_plat)
+                    p_at, p_a0, p_a1 = async_vec.platinum_actions_for(b_env_ids[p_pos])
+                    at_np[p_pos] = p_at
+                    a0_np[p_pos] = p_a0
+                    a1_np[p_pos] = p_a1
+                else:
+                    p_at, p_a0, p_a1 = vec.platinum_actions()
+                    at_np[use_plat] = p_at[use_plat]
+                    a0_np[use_plat] = p_a0[use_plat]
+                    a1_np[use_plat] = p_a1[use_plat]
 
             if league_indices:
                 with torch.inference_mode(), amp_ctx:
                     for opp_name, idxs in league_indices.items():
                         opp_model = pool.get_model(opp_name, dev)
-                        o_idx_np = np.asarray(idxs, dtype=np.int64)
-                        o_obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[o_idx_np])).to(
+                        o_pos_np = np.asarray(idxs, dtype=np.int64)
+                        o_obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[o_pos_np])).to(
                             device=dev, dtype=rollout_obs_dtype, non_blocking=True
                         )
-                        o_extras_np = {k: state[k][o_idx_np] for k in V2_EXTRA_KEYS if k in state}
+                        o_extras_np = {k: b_state[k][o_pos_np] for k in V2_EXTRA_KEYS if k in b_state}
                         o_extras_t = v2_extras_np_to_torch(o_extras_np, dev)
-                        o_masks_t = LazyMaskProvider(state, o_idx_np, dev)
+                        o_masks_t = LazyMaskProvider(b_state, o_pos_np, dev)
                         oat, oa0, oa1, _, _, _ = opp_model.act(
                             o_obs_t,
                             o_masks_t,
@@ -641,149 +764,153 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                             extras=o_extras_t,
                         )
                         oact_cpu = torch.stack([oat, oa0, oa1], dim=-1).cpu().numpy()
-                        for pos, ei in enumerate(idxs):
-                            at_np[ei] = oact_cpu[pos, 0]
-                            a0_np[ei] = oact_cpu[pos, 1]
-                            a1_np[ei] = oact_cpu[pos, 2]
+                        at_np[o_pos_np] = oact_cpu[:, 0].astype(np.uint8)
+                        a0_np[o_pos_np] = oact_cpu[:, 1].astype(np.int32)
+                        a1_np[o_pos_np] = oact_cpu[:, 2].astype(np.int32)
 
-            for i in range(n_envs):
-                if is_opp_turn[i]:
-                    continue
-                action_counts[int(at_np[i])] += 1
-                slot = int(slots_np[i])
-                prev = pending[i].pop(slot, None)
-                if prev is not None:
-                    tr = active_traces.setdefault((i, slot), [])
-                    tr.append(prev)
-                pending[i][slot] = {
-                    "step_idx": step_idx,
-                    "env_idx": i,
-                    "slot": slot,
-                    "wave": int(waves_np[i]),
-                    "atype": int(at_np[i]),
-                    "arg0": int(a0_np[i]),
-                    "arg1": int(a1_np[i]),
-                    "log_prob": float(lp_np[i]),
-                    "value": float(val_np[i]),
-                    "reward": 0.0,
-                    "is_peer": env_match[i][0] in ("self_play", "league"),
-                    "aux_leak": None,
-                }
+            if len(learner_pos) > 0:
+                step_idx = len(rollout_states)
+                # Store only learner-controlled rows and only tensors needed by _stack_batch (~45% less RAM).
+                stored_step: dict[str, np.ndarray] = {"obs": obs_np[learner_pos]}
+                for k in V2_EXTRA_KEYS:
+                    if k in b_state:
+                        stored_step[k] = b_state[k][learner_pos]
+                for k in mask_keys:
+                    stored_step[k] = b_state[k][learner_pos]
+                rollout_states.append(stored_step)
+                for l_row, pos_val in enumerate(learner_pos):
+                    pos = int(pos_val)
+                    ei = int(b_env_ids[pos])
+                    action_counts[int(at_np[pos])] += 1
+                    slot = int(slots_np[pos])
+                    prev = pending[ei].pop(slot, None)
+                    if prev is not None:
+                        tr = active_traces.setdefault((ei, slot), [])
+                        tr.append(prev)
+                    pending[ei][slot] = {
+                        "step_idx": step_idx,
+                        "env_idx": l_row,
+                        "slot": slot,
+                        "wave": int(waves_np[pos]),
+                        "atype": int(at_np[pos]),
+                        "arg0": int(a0_np[pos]),
+                        "arg1": int(a1_np[pos]),
+                        "log_prob": float(lp_np[pos]),
+                        "value": float(val_np[pos]),
+                        "reward": 0.0,
+                        "is_peer": env_match[ei][0] in ("self_play", "league"),
+                        "aux_leak": None,
+                    }
+            return at_np, a0_np, a1_np
 
-            next_state = vec.step_all(at_np, a0_np, a1_np)
-            total_env_steps += n_envs
-            rewards_by_slot = next_state["rewards_by_slot"]
-            dones = next_state["dones"]
-            winners = next_state["winners"]
-            term_waves = next_state["terminal_waves"]
-            completed_waves = next_state.get("last_completed_waves")
-            wave_leaks = next_state.get("last_wave_leaks")
+        model.eval()
+        rollout_steps_collected = 0
+        if cfg.async_rollout:
+            target_steps = cfg.rollout_steps * n_envs
+            min_b = (
+                cfg.async_min_batch
+                if cfg.async_min_batch > 0
+                else max(1, min(128, max(1, n_envs // 2)))
+            )
+            max_b = (
+                cfg.async_max_batch
+                if cfg.async_max_batch > 0
+                else max(min_b, min(160, max(1, (n_envs * 5) // 8)))
+            )
+            while rollout_steps_collected < target_steps:
+                batch = async_vec.recv_ready(min_batch=min_b, max_batch=max_b)
+                b_ids = batch["env_ids"]
+                _credit_batch_outcomes(batch, b_ids, batch["has_step"])
+                at_np, a0_np, a1_np = _select_batch_actions(batch, b_ids, is_async=True)
+                async_vec.submit_actions(b_ids, at_np, a0_np, a1_np)
+                b_len = len(b_ids)
+                rollout_steps_collected += b_len
+                total_env_steps += b_len
 
-            for i in range(n_envs):
-                for slot, rec in pending[i].items():
-                    rec["reward"] += float(rewards_by_slot[i, slot])
+            drained = async_vec.drain_ready()
+            d_ids = drained["env_ids"]
+            assert len(d_ids) == n_envs, f"async drain expected {n_envs} envs, got {len(d_ids)}"
+            _credit_batch_outcomes(drained, d_ids, drained["has_step"])
 
-                if completed_waves is not None and wave_leaks is not None:
-                    cw = int(completed_waves[i])
-                    if cw > last_seen_wave[i]:
-                        last_seen_wave[i] = cw
-                        leaks_i = wave_leaks[i]
+            if not (cfg.drop_truncated and len(finished_samples) > 0):
+                with torch.inference_mode(), amp_ctx:
+                    cur_vals = (
+                        model.value(
+                            torch.as_tensor(drained["obs"], device=dev, dtype=torch.float32),
+                            extras=v2_extras_np_to_torch(drained, dev),
+                        )
+                        .float()
+                        .cpu()
+                        .numpy()
+                    )
+                cur_slots = drained["current_slots"]
+                val_by_env = {int(d_ids[pos]): (float(cur_vals[pos]), int(cur_slots[pos])) for pos in range(len(d_ids))}
+                for ei in range(n_envs):
+                    c_val, c_slot = val_by_env[ei]
+                    for slot, rec in pending[ei].items():
+                        tr = active_traces.pop((ei, slot), [])
+                        tr.append(rec)
+                        boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(slot))
+                        _compute_gae_segment(
+                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
+                            wave_step_weighting=cfg.wave_step_weighting,
+                        )
+                        finished_samples.extend(tr)
+                for (ei, sl), tr in active_traces.items():
+                    if tr:
+                        c_val, c_slot = val_by_env[ei]
+                        boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(sl))
+                        _compute_gae_segment(
+                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
+                            wave_step_weighting=cfg.wave_step_weighting,
+                        )
+                        finished_samples.extend(tr)
+            async_vec.requeue_ready(d_ids)
+        else:
+            all_env_ids = np.arange(n_envs, dtype=np.int64)
+            assert state is not None
+            for _step in range(cfg.rollout_steps):
+                at_np, a0_np, a1_np = _select_batch_actions(state, all_env_ids, is_async=False)
+                next_state = vec.step_all(at_np, a0_np, a1_np)
+                rollout_steps_collected += n_envs
+                total_env_steps += n_envs
+                _credit_batch_outcomes(next_state, all_env_ids, None)
+                state = next_state
 
-                        def _label_rec(r: dict[str, Any]) -> None:
-                            if r["aux_leak"] is None and r["wave"] == cw:
-                                sl = int(r["slot"])
-                                esl = enemy_target_map.get(sl)
-                                if esl is not None and leaks_i[sl] >= 0.0 and leaks_i[esl] >= 0.0:
-                                    r["aux_leak"] = (float(leaks_i[sl]), float(leaks_i[esl]))
-
-                        for rec in pending[i].values():
-                            _label_rec(rec)
-                        for (ei, _sl), tr in active_traces.items():
-                            if ei == i:
-                                for rec in tr:
-                                    _label_rec(rec)
-
-                if bool(dones[i]):
-                    last_seen_wave[i] = 0
-                    ep_finished += 1
-                    ep_waves_sum += int(term_waves[i])
-                    mkind, opp_side, opp_name = env_match[i]
-                    if mkind in ("heuristic", "gold", "platinum", "league"):
-                        w = int(winners[i])
-                        learner_west = opp_side == 1
-                        if w == 0:
-                            score = 0.5
-                        elif (w == 1 and learner_west) or (w == -1 and not learner_west):
-                            score = 1.0
-                        else:
-                            score = 0.0
-                        pool.record_match(opp_name, score)
-
+            if not (cfg.drop_truncated and len(finished_samples) > 0):
+                with torch.inference_mode(), amp_ctx:
+                    cur_vals = (
+                        model.value(
+                            torch.as_tensor(state["obs"], device=dev, dtype=torch.float32),
+                            extras=v2_extras_np_to_torch(state, dev),
+                        )
+                        .float()
+                        .cpu()
+                        .numpy()
+                    )
+                cur_slots = state["current_slots"]
+                for i in range(n_envs):
+                    c_val = float(cur_vals[i])
+                    c_slot = int(cur_slots[i])
                     for slot, rec in pending[i].items():
                         tr = active_traces.pop((i, slot), [])
                         tr.append(rec)
+                        boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(slot))
                         _compute_gae_segment(
-                            tr, 0.0, True, cfg.gamma, cfg.gae_lambda,
+                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
                             wave_step_weighting=cfg.wave_step_weighting,
                         )
                         finished_samples.extend(tr)
-                    pending[i].clear()
-                    for (ei, sl) in [k for k in active_traces if k[0] == i]:
-                        tr = active_traces.pop((ei, sl))
+                for (ei, sl), tr in active_traces.items():
+                    if tr:
+                        boot_val = _bootstrap_value_for_slot(
+                            float(cur_vals[ei]), int(cur_slots[ei]), int(sl)
+                        )
                         _compute_gae_segment(
-                            tr, 0.0, True, cfg.gamma, cfg.gae_lambda,
+                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
                             wave_step_weighting=cfg.wave_step_weighting,
                         )
                         finished_samples.extend(tr)
-                    env_match[i] = _sample_env_opponent(
-                        rng,
-                        pool,
-                        p_self,
-                        p_league,
-                        p_heur,
-                        i,
-                        upd,
-                        active_snaps=active_snaps,
-                        p_plat=p_plat,
-                        p_gold=p_gold,
-                    )
-
-            state = next_state
-
-        if not (cfg.drop_truncated and len(finished_samples) > 0):
-            with torch.inference_mode(), amp_ctx:
-                cur_vals = (
-                    model.value(
-                        torch.as_tensor(state["obs"], device=dev, dtype=torch.float32),
-                        extras=v2_extras_np_to_torch(state, dev),
-                    )
-                    .float()
-                    .cpu()
-                    .numpy()
-                )
-            cur_slots = state["current_slots"]
-            for i in range(n_envs):
-                c_val = float(cur_vals[i])
-                c_slot = int(cur_slots[i])
-                for slot, rec in pending[i].items():
-                    tr = active_traces.pop((i, slot), [])
-                    tr.append(rec)
-                    boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(slot))
-                    _compute_gae_segment(
-                        tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
-                        wave_step_weighting=cfg.wave_step_weighting,
-                    )
-                    finished_samples.extend(tr)
-            for (ei, sl), tr in active_traces.items():
-                if tr:
-                    boot_val = _bootstrap_value_for_slot(
-                        float(cur_vals[ei]), int(cur_slots[ei]), int(sl)
-                    )
-                    _compute_gae_segment(
-                        tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
-                        wave_step_weighting=cfg.wave_step_weighting,
-                    )
-                    finished_samples.extend(tr)
 
         batch_np = _stack_batch(finished_samples, rollout_states, mask_keys)
         rollout_states.clear()
@@ -801,8 +928,25 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             else:
                 adv = (adv - adv.mean()) / (adv.std() + 1e-8)
 
-        obs_b = torch.from_numpy(batch_np["obs"]).to(dev)
-        extras_b = v2_extras_np_to_torch(batch_np, dev)
+        # Keep heavy rollout tensors (obs, v2 extras, 13 masks) in CPU RAM and stream only each
+        # minibatch to GPU so VRAM stays <1 GB instead of spilling 6+ GB into WDDM shared memory.
+        present_extras = tuple(k for k in V2_EXTRA_KEYS if k in batch_np)
+
+        def _slice_heavy_to_dev(
+            rows_idx: Any,
+        ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, torch.Tensor]]:
+            mb_obs = torch.from_numpy(np.ascontiguousarray(batch_np["obs"][rows_idx])).to(
+                device=dev, non_blocking=True
+            )
+            mb_ex = v2_extras_np_to_torch({k: batch_np[k][rows_idx] for k in present_extras}, dev)
+            mb_mk = {
+                k: torch.from_numpy(np.ascontiguousarray(batch_np[k][rows_idx])).to(
+                    device=dev, dtype=torch.bool, non_blocking=True
+                )
+                for k in mask_keys
+            }
+            return mb_obs, mb_ex, mb_mk
+
         at_b = torch.from_numpy(batch_np["atype"]).to(dev)
         a0_b = torch.from_numpy(batch_np["arg0"]).to(dev)
         a1_b = torch.from_numpy(batch_np["arg1"]).to(dev)
@@ -813,7 +957,6 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         peer_b = torch.from_numpy(batch_np["is_peer"]).to(dev)
         aux_tgt_b = torch.from_numpy(batch_np["aux_leak_target"]).to(dev)
         aux_val_b = torch.from_numpy(batch_np["aux_leak_valid"]).to(dev)
-        masks_b = {k: torch.from_numpy(batch_np[k]).to(dev) for k in mask_keys}
 
         # Precompute frozen ref_model action-type + sub-action log-probs once per update.
         ref_lp_b: torch.Tensor | None = None
@@ -827,11 +970,9 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             with torch.no_grad(), amp_ctx:
                 for rs in range(0, n_samples, ref_chunk):
                     re = min(n_samples, rs + ref_chunk)
-                    sl_idx = torch.arange(rs, re, device=dev)
-                    r_masks = {k: v[rs:re] for k, v in masks_b.items()}
-                    r_extras = slice_v2_extras(extras_b, sl_idx)
+                    r_obs, r_extras, r_masks = _slice_heavy_to_dev(slice(rs, re))
                     r_lp, r_hv, r_sub = ref_model.ref_action_log_probs(
-                        obs_b[rs:re],
+                        r_obs,
                         r_masks,
                         at_b[rs:re],
                         a0_b[rs:re],
@@ -858,14 +999,14 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         mb_size = min(cfg.minibatch_size, n_samples)
 
         for ep_idx in range(cfg.ppo_epochs):
-            perm = torch.randperm(n_samples, device=dev)
+            perm_cpu = torch.randperm(n_samples)
             for mb_idx, start in enumerate(range(0, n_samples, mb_size)):
-                idx = perm[start : start + mb_size]
-                mb_masks = {k: v[idx] for k, v in masks_b.items()}
-                mb_extras = slice_v2_extras(extras_b, idx)
+                idx_cpu = perm_cpu[start : start + mb_size]
+                idx = idx_cpu.to(device=dev, non_blocking=True)
+                mb_obs, mb_extras, mb_masks = _slice_heavy_to_dev(idx_cpu.numpy())
                 with amp_ctx:
                     new_lp, ent, _val, v_raw, aux_leak, at_logits = model.evaluate_actions_rich(
-                        obs_b[idx],
+                        mb_obs,
                         mb_masks,
                         at_b[idx],
                         a0_b[idx],
@@ -929,7 +1070,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     elif not in_critic_warmup and ref_model is not None and ep_idx == 0 and mb_idx == 0:
                         with torch.no_grad():
                             ref_lp_mb, ref_hv_mb = ref_model.action_type_log_probs(
-                                obs_b[idx], mb_masks, extras=mb_extras
+                                mb_obs, mb_masks, extras=mb_extras
                             )
                             kl_sum += float(
                                 Ltd2ActorCritic.kl_action_type_from_logits(
@@ -950,6 +1091,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 vf_sum += float(vf_loss.item())
                 ent_sum += float(ent_loss.item())
                 n_mb += 1
+
+        del batch_np
 
         upd_elapsed = max(1e-6, time.perf_counter() - upd_t0)
         tot_act = max(1, int(action_counts.sum()))
@@ -1135,7 +1278,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "best_eval_wr": float(best_eval_wr),
             "best_eval_plat_wr": float(best_eval_plat_wr),
             "best_eval_bc_wr": float(best_eval_bc_wr),
-            "steps_per_sec": float((cfg.rollout_steps * n_envs) / upd_elapsed),
+            "steps_per_sec": float(rollout_steps_collected / upd_elapsed),
             "elapsed_total_secs": float(time.perf_counter() - run_start_t),
             "action_dist": act_dist,
         }
@@ -1218,10 +1361,14 @@ def evaluate_vs_heuristic(
     policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
 
     guard = 0
+    obs_dt = torch.bfloat16 if (use_amp and dev.type == "cuda") else torch.float32
+    all_idx = np.arange(games, dtype=np.int64)
     while not bool(done_flags.all()) and guard < 15_000:
-        obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
+        obs_t = torch.from_numpy(np.ascontiguousarray(state["obs"])).to(
+            device=dev, dtype=obs_dt, non_blocking=True
+        )
         extras_t = v2_extras_np_to_torch(state, dev)
-        masks_t = masks_np_to_torch(state, dev)
+        masks_t = LazyMaskProvider(state, all_idx, dev)
         with torch.inference_mode(), amp_ctx:
             at_t, a0_t, a1_t, _, _, _ = model.act(
                 obs_t, masks_t, deterministic=deterministic, need_entropy=False, extras=extras_t
@@ -1313,10 +1460,14 @@ def evaluate_vs_platinum(
     policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
 
     guard = 0
+    obs_dt = torch.bfloat16 if (use_amp and dev.type == "cuda") else torch.float32
+    all_idx = np.arange(games, dtype=np.int64)
     while not bool(done_flags.all()) and guard < 15_000:
-        obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
+        obs_t = torch.from_numpy(np.ascontiguousarray(state["obs"])).to(
+            device=dev, dtype=obs_dt, non_blocking=True
+        )
         extras_t = v2_extras_np_to_torch(state, dev)
-        masks_t = masks_np_to_torch(state, dev)
+        masks_t = LazyMaskProvider(state, all_idx, dev)
         with torch.inference_mode(), amp_ctx:
             at_t, a0_t, a1_t, _, _, _ = model.act(
                 obs_t, masks_t, deterministic=deterministic, need_entropy=False, extras=extras_t
@@ -1410,6 +1561,7 @@ def evaluate_vs_model(
     policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
 
     guard = 0
+    obs_dt = torch.bfloat16 if (use_amp and dev.type == "cuda") else torch.float32
     while not bool(done_flags.all()) and guard < 15_000:
         slots = state["current_slots"]
         is_west = slots <= 4
@@ -1420,42 +1572,46 @@ def evaluate_vs_model(
         a0_np = np.zeros(games, dtype=np.int32)
         a1_np = np.zeros(games, dtype=np.int32)
 
-        obs_t = torch.as_tensor(state["obs"], device=dev, dtype=torch.float32)
-        extras_t = v2_extras_np_to_torch(state, dev)
-        masks_t = masks_np_to_torch(state, dev)
-
         if pol_turn.any():
-            idx_p = torch.as_tensor(np.flatnonzero(pol_turn), device=dev, dtype=torch.long)
-            sub_masks = {k: v[idx_p] for k, v in masks_t.items()}
-            sub_extras = slice_v2_extras(extras_t, idx_p)
+            pos_p = np.flatnonzero(pol_turn)
+            obs_p = torch.from_numpy(np.ascontiguousarray(state["obs"][pos_p])).to(
+                device=dev, dtype=obs_dt, non_blocking=True
+            )
+            sub_extras = v2_extras_np_to_torch(
+                {k: state[k][pos_p] for k in V2_EXTRA_KEYS if k in state}, dev
+            )
+            sub_masks = LazyMaskProvider(state, pos_p, dev)
             with torch.inference_mode(), amp_ctx:
                 at_p, a0_p, a1_p, _, _, _ = model.act(
-                    obs_t[idx_p],
+                    obs_p,
                     sub_masks,
                     deterministic=deterministic,
                     need_entropy=False,
                     extras=sub_extras,
                 )
             act_cpu = torch.stack([at_p, a0_p, a1_p], dim=-1).cpu().numpy()
-            pos_p = np.flatnonzero(pol_turn)
             at_np[pos_p] = act_cpu[:, 0].astype(np.uint8)
             a0_np[pos_p] = act_cpu[:, 1].astype(np.int32)
             a1_np[pos_p] = act_cpu[:, 2].astype(np.int32)
 
         if opp_turn.any():
-            idx_o = torch.as_tensor(np.flatnonzero(opp_turn), device=dev, dtype=torch.long)
-            sub_masks = {k: v[idx_o] for k, v in masks_t.items()}
-            sub_extras = slice_v2_extras(extras_t, idx_o)
+            pos_o = np.flatnonzero(opp_turn)
+            obs_o = torch.from_numpy(np.ascontiguousarray(state["obs"][pos_o])).to(
+                device=dev, dtype=obs_dt, non_blocking=True
+            )
+            sub_extras = v2_extras_np_to_torch(
+                {k: state[k][pos_o] for k in V2_EXTRA_KEYS if k in state}, dev
+            )
+            sub_masks = LazyMaskProvider(state, pos_o, dev)
             with torch.inference_mode(), amp_ctx:
                 at_o, a0_o, a1_o, _, _, _ = opponent_model.act(
-                    obs_t[idx_o],
+                    obs_o,
                     sub_masks,
                     deterministic=deterministic,
                     need_entropy=False,
                     extras=sub_extras,
                 )
             act_cpu = torch.stack([at_o, a0_o, a1_o], dim=-1).cpu().numpy()
-            pos_o = np.flatnonzero(opp_turn)
             at_np[pos_o] = act_cpu[:, 0].astype(np.uint8)
             a0_np[pos_o] = act_cpu[:, 1].astype(np.int32)
             a1_np[pos_o] = act_cpu[:, 2].astype(np.int32)

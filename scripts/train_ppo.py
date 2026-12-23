@@ -139,6 +139,14 @@ def main() -> None:
     p.add_argument("--device", default="auto")
     p.add_argument("--threads", type=int, default=None, help="Cap Rust simulation worker threads")
     p.add_argument("--amp", dest="use_amp", action="store_true", default=False)
+    p.add_argument(
+        "--async-rollout",
+        action="store_true",
+        default=False,
+        help="Use PyAsyncVecEnv ready-batch stepping to overlap Rust combat sim with GPU inference",
+    )
+    p.add_argument("--async-min-batch", type=int, default=0, help="Min ready envs per async inference batch (0=auto)")
+    p.add_argument("--async-max-batch", type=int, default=0, help="Max ready envs per async inference batch (0=auto)")
     args = p.parse_args()
 
     is_v2 = args.arch == "v2"
@@ -216,6 +224,9 @@ def main() -> None:
         device=args.device,
         use_amp=args.use_amp,
         num_threads=args.threads,
+        async_rollout=args.async_rollout,
+        async_min_batch=args.async_min_batch,
+        async_max_batch=args.async_max_batch,
     )
     _model, hist = train_ppo(cfg)
     print(json.dumps({"updates_recorded": len(hist), "last": hist[-1] if hist else None}, indent=2))
