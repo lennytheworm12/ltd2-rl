@@ -18,6 +18,7 @@ from ltd2_rl.action_codec import ActionType
 from ltd2_rl.league import GOLD_OPPONENT, HEURISTIC_OPPONENT, PLATINUM_OPPONENT, OpponentPool
 from ltd2_rl.model import (
     V2_EXTRA_KEYS,
+    LazyMaskProvider,
     Ltd2ActorCritic,
     PolicyConfig,
     load_checkpoint,
@@ -571,13 +572,15 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             val_np = np.zeros(n_envs, dtype=np.float32)
 
             # Only transfer and run learner inference on learner-controlled turns.
+            rollout_obs_dtype = torch.bfloat16 if (cfg.use_amp and dev.type == "cuda") else torch.float32
             learner_idx = np.flatnonzero(~is_opp_turn)
             if len(learner_idx) > 0:
-                l_obs_t = torch.as_tensor(obs_np[learner_idx], device=dev, dtype=torch.float32)
+                l_obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[learner_idx])).to(
+                    device=dev, dtype=rollout_obs_dtype, non_blocking=True
+                )
                 l_extras_np = {k: state[k][learner_idx] for k in V2_EXTRA_KEYS if k in state}
                 l_extras_t = v2_extras_np_to_torch(l_extras_np, dev)
-                l_masks_np = {k: state[k][learner_idx] for k in mask_keys}
-                l_masks_t = masks_np_to_torch(l_masks_np, dev)
+                l_masks_t = LazyMaskProvider(state, learner_idx, dev)
                 with torch.inference_mode(), amp_ctx:
                     at_t, a0_t, a1_t, lp_t, _ent_t, val_t = model.act(
                         l_obs_t,
@@ -623,11 +626,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 with torch.inference_mode(), amp_ctx:
                     for opp_name, idxs in league_indices.items():
                         opp_model = pool.get_model(opp_name, dev)
-                        o_obs_t = torch.as_tensor(obs_np[idxs], device=dev, dtype=torch.float32)
-                        o_extras_np = {k: state[k][idxs] for k in V2_EXTRA_KEYS if k in state}
+                        o_idx_np = np.asarray(idxs, dtype=np.int64)
+                        o_obs_t = torch.from_numpy(np.ascontiguousarray(obs_np[o_idx_np])).to(
+                            device=dev, dtype=rollout_obs_dtype, non_blocking=True
+                        )
+                        o_extras_np = {k: state[k][o_idx_np] for k in V2_EXTRA_KEYS if k in state}
                         o_extras_t = v2_extras_np_to_torch(o_extras_np, dev)
-                        o_masks_np = {k: state[k][idxs] for k in mask_keys}
-                        o_masks_t = masks_np_to_torch(o_masks_np, dev)
+                        o_masks_t = LazyMaskProvider(state, o_idx_np, dev)
                         oat, oa0, oa1, _, _, _ = opp_model.act(
                             o_obs_t,
                             o_masks_t,

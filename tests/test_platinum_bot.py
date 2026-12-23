@@ -336,3 +336,41 @@ def test_ppo_seeds_elo_from_init_and_league_ckpts(tmp_path: Path) -> None:
     assert loaded.learner_elo == pytest.approx(1525.0)
     assert loaded.entries["init_anchor"].elo == pytest.approx(1525.0)
     assert loaded.entries["sparring_0_spar"].elo == pytest.approx(1460.0)
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_lazy_mask_provider_exact_act_parity() -> None:
+    import torch
+    from ltd2_rl.model import LazyMaskProvider, masks_np_to_torch, v2_extras_np_to_torch
+
+    vec = ltd2_env_rs.PyVecEnv(str(MAP_DIR), mode="2v2", num_envs=8, base_seed=555, max_waves=6, num_threads=2)
+    st = vec.reset_all()
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg_m = PolicyConfig.v2_from_bridge(
+        bridge,
+        hidden_dim=64,
+        num_blocks=1,
+        spatial_channels=16,
+        spatial_blocks=1,
+        entity_dim=32,
+        entity_layers=1,
+        entity_heads=2,
+        value_bins=11,
+    )
+    m = Ltd2ActorCritic(cfg_m)
+    m.eval()
+    dev = torch.device("cpu")
+    sub_idx = np.array([1, 3, 4, 6, 7], dtype=np.int64)
+
+    for _ in range(15):
+        obs_t = torch.from_numpy(np.ascontiguousarray(st["obs"][sub_idx])).to(dev, dtype=torch.float32)
+        ex_t = v2_extras_np_to_torch({k: st[k][sub_idx] for k in ("unit_id_grid", "buff_bits", "buff_stacks", "wave_history", "live_combat", "tower_cells") if k in st}, dev)
+        full_m = masks_np_to_torch({k: st[k][sub_idx] for k in st if k in ("action_types", "variants", "build_fighters", "build_cells", "upgrade_targets", "sell_towers", "downgrade_towers", "mercs", "king_researches", "tower_abilities", "spells", "champion_towers", "reroll_modes")}, dev)
+        lazy_m = LazyMaskProvider(st, sub_idx, dev)
+        with torch.inference_mode():
+            r_full = m.act(obs_t, full_m, deterministic=True, need_entropy=True, extras=ex_t)
+            r_lazy = m.act(obs_t, lazy_m, deterministic=True, need_entropy=True, extras=ex_t)
+        for tf, tl in zip(r_full, r_lazy):
+            assert torch.equal(tf, tl)
+        pa, p0, p1 = vec.platinum_actions()
+        st = vec.step_all(pa.astype(np.uint8), p0, p1)

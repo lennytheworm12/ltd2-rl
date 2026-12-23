@@ -731,7 +731,62 @@ def masks_np_to_torch(state_dict: dict[str, np.ndarray], device: torch.device) -
         "champion_towers",
         "reroll_modes",
     )
-    return {k: torch.as_tensor(state_dict[k], device=device, dtype=torch.bool) for k in keys}
+    return {
+        k: torch.from_numpy(np.ascontiguousarray(state_dict[k])).to(
+            device=device, dtype=torch.bool, non_blocking=True
+        )
+        for k in keys
+    }
+
+
+class _LazyMaskView:
+    """Slices and transfers only the exact active rollout rows of a boolean mask to `device`."""
+
+    __slots__ = ("_arr", "_row_idx", "_device")
+
+    def __init__(self, arr: np.ndarray, row_idx: np.ndarray, device: torch.device) -> None:
+        self._arr = arr
+        self._row_idx = row_idx
+        self._device = device
+
+    def __getitem__(self, idx: Any) -> torch.Tensor:
+        if isinstance(idx, tuple):
+            i0 = idx[0].detach().cpu().numpy() if isinstance(idx[0], torch.Tensor) else np.asarray(idx[0])
+            rest = tuple(
+                x.detach().cpu().numpy() if isinstance(x, torch.Tensor) else x for x in idx[1:]
+            )
+            sub = self._arr[(self._row_idx[i0], *rest)]
+        else:
+            i0 = idx.detach().cpu().numpy() if isinstance(idx, torch.Tensor) else np.asarray(idx)
+            sub = self._arr[self._row_idx[i0]]
+        return torch.from_numpy(np.ascontiguousarray(sub)).to(
+            device=self._device, dtype=torch.bool, non_blocking=True
+        )
+
+
+class LazyMaskProvider:
+    """Drop-in `masks` mapping for `model.act()` that only sends `action_types` upfront.
+
+    Heavy sub-masks (`upgrade_targets`, `tower_abilities`, `build_cells`, etc.) are sliced
+    for the few active envs only when that sub-head actually fires (~98% less mask PCIe traffic).
+    """
+
+    __slots__ = ("_state", "_row_idx", "_device", "_at_tensor")
+
+    def __init__(
+        self, state_dict: dict[str, np.ndarray], row_idx: np.ndarray, device: torch.device
+    ) -> None:
+        self._state = state_dict
+        self._row_idx = np.asarray(row_idx, dtype=np.int64)
+        self._device = device
+        self._at_tensor = torch.from_numpy(
+            np.ascontiguousarray(state_dict["action_types"][self._row_idx])
+        ).to(device=device, dtype=torch.bool, non_blocking=True)
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "action_types":
+            return self._at_tensor
+        return _LazyMaskView(self._state[key], self._row_idx, self._device)
 
 
 V2_EXTRA_KEYS: tuple[str, ...] = (
@@ -764,9 +819,15 @@ def v2_extras_np_to_torch(
             continue
         dt = torch.long if k in ("unit_id_grid", "buff_bits", "tower_cells") else torch.float32
         if isinstance(raw, torch.Tensor):
-            out[k] = raw.to(device=device, dtype=dt)
+            out[k] = raw.to(device=device, dtype=dt, non_blocking=True)
         else:
-            out[k] = torch.as_tensor(raw, device=device, dtype=dt)
+            arr = np.asarray(raw)
+            # Transfer compact integer types over PCIe and cast to int64 on GPU (2-4x less traffic).
+            if arr.dtype == np.uint16:
+                arr = arr.astype(np.int32)
+            out[k] = torch.from_numpy(np.ascontiguousarray(arr)).to(
+                device=device, non_blocking=True
+            ).to(dtype=dt)
     return out
 
 
