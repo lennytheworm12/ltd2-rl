@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from ltd2_rl.action_codec import ActionType
+from ltd2_rl.gm_placement import GMPlacementPrior, compute_gm_placement_kl
 from ltd2_rl.league import GOLD_OPPONENT, HEURISTIC_OPPONENT, PLATINUM_OPPONENT, OpponentPool
 from ltd2_rl.model import (
     V2_EXTRA_KEYS,
@@ -113,6 +114,13 @@ class PPOConfig:
     async_rollout: bool = False
     async_min_batch: int = 0
     async_max_batch: int = 0
+    half_tile: bool = False
+    exploiter_target_ckpt: str | None = None
+    exploiter_self_play_prob: float = 0.15
+    gm_placement_prior: str | None = None
+    gm_placement_kl: float = 0.0
+    gm_placement_kl_end: float = 0.0
+    gm_placement_kl_decay_updates: int | None = None
 
 
 def _select_device(device: str) -> torch.device:
@@ -189,6 +197,7 @@ def _stack_batch(
 
     out: dict[str, Any] = {
         "obs": obs_out,
+        "wave": np.asarray([s["wave"] for s in samples], dtype=np.int64),
         "atype": np.asarray([s["atype"] for s in samples], dtype=np.int64),
         "arg0": np.asarray([s["arg0"] for s in samples], dtype=np.int64),
         "arg1": np.asarray([s["arg1"] for s in samples], dtype=np.int64),
@@ -278,7 +287,6 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     torch.manual_seed(cfg.base_seed)
     rng = np.random.default_rng(cfg.base_seed)
 
-    bridge = ltd2_env_rs.EnvBridge(cfg.map_dir)
     run_p = Path(cfg.run_dir) if cfg.run_dir else None
     ckpt_dir = run_p / "checkpoints" if run_p else None
     latest_path = ckpt_dir / "latest.pt" if ckpt_dir else None
@@ -293,6 +301,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     best_eval_wr = -1.0
     best_eval_bc_wr = -1.0
     best_eval_plat_wr = -1.0
+    best_eval_target_wr = -1.0
     resumed_opt_state: dict[str, Any] | None = None
     init_extra: dict[str, Any] = {}
 
@@ -303,10 +312,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         best_eval_wr = float(extra.get("best_eval_wr", -1.0))
         best_eval_bc_wr = float(extra.get("best_eval_bc_wr", -1.0))
         best_eval_plat_wr = float(extra.get("best_eval_plat_wr", -1.0))
+        best_eval_target_wr = float(extra.get("best_eval_target_wr", -1.0))
         resumed_opt_state = extra.get("optimizer_state")
     elif cfg.init_ckpt:
         model, init_extra = load_checkpoint(cfg.init_ckpt, device=dev)
     else:
+        bridge_kwargs = {"half_tile": True} if cfg.half_tile else {}
+        bridge = ltd2_env_rs.EnvBridge(cfg.map_dir, **bridge_kwargs)
         is_v2 = cfg.arch_version == "v2"
         pol_cfg = PolicyConfig.from_bridge(
             bridge,
@@ -334,6 +346,14 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             max_entities=cfg.max_entities,
         )
         model = Ltd2ActorCritic(pol_cfg).to(dev)
+
+    if cfg.half_tile and not model.cfg.half_tile:
+        raise ValueError(
+            "Loaded checkpoint uses 14x9 full-tile grid while --half-tile (27x17) was requested; "
+            "run scripts/warmstart_v3.py first to convert the v2+ checkpoint to v3."
+        )
+    use_half_tile = bool(cfg.half_tile or model.cfg.half_tile)
+    half_tile_kwargs = {"half_tile": True} if use_half_tile else {}
 
     def _make_adam(lr_val: float) -> torch.optim.Optimizer:
         try:
@@ -381,6 +401,35 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             lc_elo = _read_ckpt_elo(lc_path)
             pool.add_snapshot(sparring_name, lc_path, protected=permanent_protected, elo=lc_elo)
 
+    EXPLOITER_TARGET_NAME = "exploiter_target"
+    exploiter_target_model: Ltd2ActorCritic | None = None
+    if cfg.exploiter_target_ckpt:
+        permanent_protected.add(EXPLOITER_TARGET_NAME)
+        if EXPLOITER_TARGET_NAME not in pool.entries:
+            tgt_elo = _read_ckpt_elo(cfg.exploiter_target_ckpt)
+            pool.add_snapshot(
+                EXPLOITER_TARGET_NAME,
+                cfg.exploiter_target_ckpt,
+                protected=permanent_protected,
+                elo=tgt_elo,
+            )
+        exploiter_target_model = pool.get_model(EXPLOITER_TARGET_NAME, dev)
+        if exploiter_target_model.cfg.grid_cells != model.cfg.grid_cells:
+            raise ValueError(
+                f"Exploiter target grid_cells ({exploiter_target_model.cfg.grid_cells}) != "
+                f"learner grid_cells ({model.cfg.grid_cells}); warm-start target to matching grid first."
+            )
+
+    gm_prior_table: torch.Tensor | None = None
+    if cfg.gm_placement_prior and (cfg.gm_placement_kl > 0.0 or cfg.gm_placement_kl_end > 0.0):
+        gm_prior = GMPlacementPrior.load(cfg.gm_placement_prior)
+        if gm_prior.grid_cells != model.cfg.grid_cells:
+            raise ValueError(
+                f"GMPlacementPrior grid_cells ({gm_prior.grid_cells}) != "
+                f"model grid_cells ({model.cfg.grid_cells})"
+            )
+        gm_prior_table = gm_prior.to_torch_table(dev)
+
     ref_model: Ltd2ActorCritic | None = None
     if cfg.init_ckpt and (cfg.bc_kl_coef > 0.0 or cfg.eval_vs_init):
         ref_model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
@@ -388,7 +437,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         for p in ref_model.parameters():
             p.requires_grad_(False)
 
-    if cfg.heuristic_opponent_prob is not None:
+    if exploiter_target_model is not None:
+        p_self = float(np.clip(cfg.exploiter_self_play_prob, 0.0, 1.0))
+        p_league = max(0.0, 1.0 - p_self)
+        p_heur = 0.0
+        p_gold = 0.0
+        p_plat = 0.0
+    elif cfg.heuristic_opponent_prob is not None:
         p_heur = float(cfg.heuristic_opponent_prob)
         p_self = max(0.0, 1.0 - p_heur)
         p_league = 0.0
@@ -424,6 +479,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             king_hp_shaping_weight=cfg.king_hp_shaping_weight,
             auto_reset=True,
             num_threads=cfg.num_threads,
+            **half_tile_kwargs,
         )
         async_vec.reset_all()
     else:
@@ -436,6 +492,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             king_hp_shaping_weight=cfg.king_hp_shaping_weight,
             auto_reset=True,
             num_threads=cfg.num_threads,
+            **half_tile_kwargs,
         )
         state = vec.reset_all()
     n_envs = cfg.num_envs
@@ -455,7 +512,11 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         "reroll_modes",
     )
 
-    active_snaps = pool.sample_active_opponents(rng, k=max(1, cfg.active_league_k))
+    active_snaps = (
+        [pool.entries[EXPLOITER_TARGET_NAME]]
+        if exploiter_target_model is not None
+        else pool.sample_active_opponents(rng, k=max(1, cfg.active_league_k))
+    )
     env_match = [
         _sample_env_opponent(
             rng,
@@ -500,17 +561,25 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             opt = _make_adam(cfg.lr)
             was_critic_warmup = False
 
-        if cfg.dynamic_opponents and cfg.heuristic_opponent_prob is None:
-            mix = pool.compute_dynamic_mix(
-                heuristic_prob=cfg.heuristic_prob,
-                include_gold=cfg.dynamic_include_gold,
-            )
-            p_self = mix["self_play"]
-            p_league = mix["league"]
-            p_heur = mix["heuristic"]
-            p_gold = mix["gold"]
-            p_plat = mix["platinum"]
-        active_snaps = pool.sample_active_opponents(rng, k=max(1, cfg.active_league_k))
+        if exploiter_target_model is not None:
+            p_self = float(np.clip(cfg.exploiter_self_play_prob, 0.0, 1.0))
+            p_league = max(0.0, 1.0 - p_self)
+            p_heur = 0.0
+            p_gold = 0.0
+            p_plat = 0.0
+            active_snaps = [pool.entries[EXPLOITER_TARGET_NAME]]
+        else:
+            if cfg.dynamic_opponents and cfg.heuristic_opponent_prob is None:
+                mix = pool.compute_dynamic_mix(
+                    heuristic_prob=cfg.heuristic_prob,
+                    include_gold=cfg.dynamic_include_gold,
+                )
+                p_self = mix["self_play"]
+                p_league = mix["league"]
+                p_heur = mix["heuristic"]
+                p_gold = mix["gold"]
+                p_plat = mix["platinum"]
+            active_snaps = pool.sample_active_opponents(rng, k=max(1, cfg.active_league_k))
         eff_total = max(1, cfg.total_updates - cfg.critic_warmup_updates)
         eff_upd = max(1, upd - cfg.critic_warmup_updates)
         upd_frac = min(1.0, (eff_upd - 1) / max(1, eff_total - 1)) if eff_total > 1 else 0.0
@@ -539,6 +608,14 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             cur_bc_kl = cfg.bc_kl_coef + (cfg.bc_kl_end - cfg.bc_kl_coef) * kl_frac
         else:
             cur_bc_kl = cfg.bc_kl_coef
+        if cfg.gm_placement_kl_decay_updates is not None and cfg.gm_placement_kl_decay_updates > 0:
+            if cfg.gm_placement_kl_decay_updates <= 1:
+                gm_frac = 1.0
+            else:
+                gm_frac = min(1.0, (eff_upd - 1) / float(cfg.gm_placement_kl_decay_updates - 1))
+            cur_gm_kl = cfg.gm_placement_kl + (cfg.gm_placement_kl_end - cfg.gm_placement_kl) * gm_frac
+        else:
+            cur_gm_kl = cfg.gm_placement_kl
 
         pending: list[dict[int, dict[str, Any]]] = [{} for _ in range(n_envs)]
         active_traces: dict[tuple[int, int], list[dict[str, Any]]] = {}
@@ -947,6 +1024,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             }
             return mb_obs, mb_ex, mb_mk
 
+        wave_b = torch.from_numpy(batch_np["wave"]).to(dev)
         at_b = torch.from_numpy(batch_np["atype"]).to(dev)
         a0_b = torch.from_numpy(batch_np["arg0"]).to(dev)
         a1_b = torch.from_numpy(batch_np["arg1"]).to(dev)
@@ -995,6 +1073,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         ent_sum = 0.0
         kl_sum = 0.0
         n_kl = 0
+        gm_kl_sum = 0.0
+        n_gm_kl = 0
         n_mb = 0
         mb_size = min(cfg.minibatch_size, n_samples)
 
@@ -1078,6 +1158,31 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                                 ).item()
                             )
                             n_kl += 1
+                    if not in_critic_warmup and gm_prior_table is not None and cur_gm_kl > 0.0:
+                        m_bld = at_b[idx] == int(ActionType.BUILD)
+                        if bool(m_bld.any()):
+                            bld_extras = (
+                                {k: v[m_bld] for k, v in mb_extras.items()}
+                                if mb_extras is not None
+                                else None
+                            )
+                            h_bld, cf_bld = model.encode_with_spatial(
+                                mb_obs[m_bld], extras=bld_extras
+                            )
+                            f_bld = a0_b[idx][m_bld].clamp(0, model.cfg.num_fighters - 1)
+                            h_cell = h_bld + model.fighter_emb(f_bld)
+                            cell_logits = model._build_cell_logits(h_cell, cf_bld)
+                            gm_kl = compute_gm_placement_kl(
+                                cell_logits,
+                                mb_masks["build_cells"][m_bld],
+                                f_bld,
+                                wave_b[idx][m_bld],
+                                gm_prior_table,
+                                temperature=cur_temp,
+                            )
+                            loss = loss + cur_gm_kl * gm_kl
+                            gm_kl_sum += float(gm_kl.item())
+                            n_gm_kl += 1
 
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite PPO loss at update {upd}: {loss.item()}")
@@ -1108,6 +1213,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         eval_wr: float | None = None
         eval_bc_wr: float | None = None
         eval_plat_wr: float | None = None
+        eval_target_wr: float | None = None
         if cfg.eval_every > 0 and (upd % cfg.eval_every == 0 or upd == cfg.total_updates):
             ev_res = evaluate_vs_heuristic(
                 model=model,
@@ -1189,7 +1295,39 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                             "best_eval_wr": best_eval_wr,
                             "best_eval_bc_wr": best_eval_bc_wr,
                             "best_eval_plat_wr": best_eval_plat_wr,
+                            "best_eval_target_wr": best_eval_target_wr,
                             "learner_elo": pool.learner_elo,
+                        },
+                    )
+            if exploiter_target_model is not None:
+                tgt_res = evaluate_vs_model(
+                    model=model,
+                    opponent_model=exploiter_target_model,
+                    map_dir=cfg.map_dir,
+                    mode=cfg.mode,
+                    games=cfg.eval_games,
+                    device=str(dev),
+                    max_waves=cfg.max_waves,
+                    base_seed=6500,
+                    use_amp=cfg.use_amp,
+                    num_threads=cfg.num_threads,
+                )
+                eval_target_wr = float(tgt_res["win_rate"])
+                if ckpt_dir is not None and eval_target_wr >= best_eval_target_wr:
+                    best_eval_target_wr = eval_target_wr
+                    save_checkpoint(
+                        ckpt_dir / "best_vs_target.pt",
+                        model,
+                        extra={
+                            "mode": cfg.mode,
+                            "update": upd,
+                            "total_env_steps": total_env_steps,
+                            "best_eval_wr": best_eval_wr,
+                            "best_eval_bc_wr": best_eval_bc_wr,
+                            "best_eval_plat_wr": best_eval_plat_wr,
+                            "best_eval_target_wr": best_eval_target_wr,
+                            "learner_elo": pool.learner_elo,
+                            "exploiter_target_ckpt": cfg.exploiter_target_ckpt,
                         },
                     )
             model.train()
@@ -1240,6 +1378,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     "best_eval_wr": best_eval_wr,
                     "best_eval_bc_wr": best_eval_bc_wr,
                     "best_eval_plat_wr": best_eval_plat_wr,
+                    "best_eval_target_wr": best_eval_target_wr,
                     "learner_elo": pool.learner_elo,
                     "optimizer_state": opt.state_dict(),
                 },
@@ -1259,12 +1398,19 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "entropy": ent_sum / max(1, n_mb),
             "bc_kl": kl_sum / max(1, n_kl),
             "cur_bc_kl": float(cur_bc_kl),
+            "gm_kl": gm_kl_sum / max(1, n_gm_kl) if n_gm_kl > 0 else 0.0,
+            "cur_gm_kl": float(cur_gm_kl),
             "cur_ent_coef": float(cur_ent_coef),
             "cur_temp": float(cur_temp),
             "lr": cur_lr,
             "learner_elo": float(pool.learner_elo),
             "gold_ema_wr": float(pool.entries[GOLD_OPPONENT].ema_win_rate),
             "plat_ema_wr": float(pool.entries[PLATINUM_OPPONENT].ema_win_rate),
+            "target_ema_wr": (
+                float(pool.entries[EXPLOITER_TARGET_NAME].ema_win_rate)
+                if EXPLOITER_TARGET_NAME in pool.entries
+                else None
+            ),
             "opp_mix": {
                 "self_play": float(p_self),
                 "gold": float(p_gold),
@@ -1275,9 +1421,11 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "eval_wr": eval_wr,
             "eval_plat_wr": eval_plat_wr,
             "eval_bc_wr": eval_bc_wr,
+            "eval_target_wr": eval_target_wr,
             "best_eval_wr": float(best_eval_wr),
             "best_eval_plat_wr": float(best_eval_plat_wr),
             "best_eval_bc_wr": float(best_eval_bc_wr),
+            "best_eval_target_wr": float(best_eval_target_wr),
             "steps_per_sec": float(rollout_steps_collected / upd_elapsed),
             "elapsed_total_secs": float(time.perf_counter() - run_start_t),
             "action_dist": act_dist,
@@ -1291,7 +1439,11 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             eval_s = f" eval_wr={eval_wr:.3f}" if eval_wr is not None else ""
             eval_pl_s = f" eval_plat={eval_plat_wr:.3f}" if eval_plat_wr is not None else ""
             eval_bc_s = f" eval_bc={eval_bc_wr:.3f}" if eval_bc_wr is not None else ""
-            if cfg.dynamic_opponents:
+            eval_tgt_s = f" eval_tgt={eval_target_wr:.3f}" if eval_target_wr is not None else ""
+            gm_s = f" gm_kl={rec['gm_kl']:.3f}" if n_gm_kl > 0 else ""
+            if exploiter_target_model is not None:
+                dyn_s = f" tgt={rec['target_ema_wr']:.2f}(sp={p_self:.2f})"
+            elif cfg.dynamic_opponents:
                 if cfg.dynamic_include_gold:
                     dyn_s = f" gold={rec['gold_ema_wr']:.2f}(p={p_gold:.2f}) plat_p={p_plat:.2f}"
                 else:
@@ -1302,8 +1454,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             print(
                 f"[ppo {cfg.mode}] upd={upd}/{cfg.total_updates} steps={total_env_steps} "
                 f"wave={rec['mean_wave']:.2f} vf={rec['vf_loss']:.4f} ent={rec['entropy']:.3f} "
-                f"kl={rec['bc_kl']:.3f} elo={rec['learner_elo']:.1f} "
-                f"sps={rec['steps_per_sec']:.0f}{dyn_s}{warm_s}{eval_s}{eval_pl_s}{eval_bc_s}",
+                f"kl={rec['bc_kl']:.3f}{gm_s} elo={rec['learner_elo']:.1f} "
+                f"sps={rec['steps_per_sec']:.0f}{dyn_s}{warm_s}{eval_s}{eval_pl_s}{eval_bc_s}{eval_tgt_s}",
                 flush=True,
             )
 
@@ -1346,6 +1498,7 @@ def evaluate_vs_heuristic(
         else contextlib.nullcontext()
     )
     model = model.to(dev).eval()
+    ht_kw = {"half_tile": True} if model.cfg.half_tile else {}
     vec = ltd2_env_rs.PyVecEnv(
         map_dir,
         mode=mode,
@@ -1354,6 +1507,7 @@ def evaluate_vs_heuristic(
         max_waves=max_waves,
         auto_reset=False,
         num_threads=num_threads,
+        **ht_kw,
     )
     state = vec.reset_all()
     done_flags = np.zeros(games, dtype=bool)
@@ -1445,6 +1599,7 @@ def evaluate_vs_platinum(
         else contextlib.nullcontext()
     )
     model = model.to(dev).eval()
+    ht_kw = {"half_tile": True} if model.cfg.half_tile else {}
     vec = ltd2_env_rs.PyVecEnv(
         map_dir,
         mode=mode,
@@ -1453,6 +1608,7 @@ def evaluate_vs_platinum(
         max_waves=max_waves,
         auto_reset=False,
         num_threads=num_threads,
+        **ht_kw,
     )
     state = vec.reset_all()
     done_flags = np.zeros(games, dtype=bool)
@@ -1546,6 +1702,7 @@ def evaluate_vs_model(
     )
     model = model.to(dev).eval()
     opponent_model = opponent_model.to(dev).eval()
+    ht_kw = {"half_tile": True} if model.cfg.half_tile else {}
     vec = ltd2_env_rs.PyVecEnv(
         map_dir,
         mode=mode,
@@ -1554,6 +1711,7 @@ def evaluate_vs_model(
         max_waves=max_waves,
         auto_reset=False,
         num_threads=num_threads,
+        **ht_kw,
     )
     state = vec.reset_all()
     done_flags = np.zeros(games, dtype=bool)

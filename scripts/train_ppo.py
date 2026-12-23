@@ -147,6 +147,36 @@ def main() -> None:
     )
     p.add_argument("--async-min-batch", type=int, default=0, help="Min ready envs per async inference batch (0=auto)")
     p.add_argument("--async-max-batch", type=int, default=0, help="Max ready envs per async inference batch (0=auto)")
+    p.add_argument(
+        "--half-tile",
+        action="store_true",
+        default=False,
+        help="Enable v3 half-tile 27x17 (459-cell) offset placement grid",
+    )
+    p.add_argument(
+        "--exploiter-target",
+        default=None,
+        help="AlphaStar-style Main Exploiter mode: train primarily against this frozen champion checkpoint (.pt)",
+    )
+    p.add_argument(
+        "--exploiter-self-play-prob",
+        type=float,
+        default=0.15,
+        help="Fraction of Exploiter envs using self-play alongside --exploiter-target (default 0.15)",
+    )
+    p.add_argument(
+        "--gm-placement-prior",
+        default=None,
+        help="Optional GM placement heatmap prior (.npz) for decaying KL guidance on build_cell_head",
+    )
+    p.add_argument("--gm-placement-kl", type=float, default=0.0, help="Initial GM build_cell KL weight")
+    p.add_argument("--gm-placement-kl-end", type=float, default=0.0, help="Final GM build_cell KL weight")
+    p.add_argument(
+        "--gm-placement-kl-decay-updates",
+        type=int,
+        default=None,
+        help="Linearly anneal --gm-placement-kl down to --gm-placement-kl-end over N updates",
+    )
     args = p.parse_args()
 
     is_v2 = args.arch == "v2"
@@ -227,6 +257,13 @@ def main() -> None:
         async_rollout=args.async_rollout,
         async_min_batch=args.async_min_batch,
         async_max_batch=args.async_max_batch,
+        half_tile=args.half_tile,
+        exploiter_target_ckpt=args.exploiter_target,
+        exploiter_self_play_prob=args.exploiter_self_play_prob,
+        gm_placement_prior=args.gm_placement_prior,
+        gm_placement_kl=args.gm_placement_kl,
+        gm_placement_kl_end=args.gm_placement_kl_end,
+        gm_placement_kl_decay_updates=args.gm_placement_kl_decay_updates,
     )
     _model, hist = train_ppo(cfg)
     print(json.dumps({"updates_recorded": len(hist), "last": hist[-1] if hist else None}, indent=2))

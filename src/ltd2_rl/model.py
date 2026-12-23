@@ -60,17 +60,19 @@ class _SpatialResBlock(nn.Module):
 
 
 class _SpatialBoardEncoder(nn.Module):
-    """2D ConvNet over stacked `(self, ally, enemy1, enemy2)` 14x9 lane boards."""
+    """2D ConvNet over stacked `(self, ally, enemy1, enemy2)` lane boards (`14x9` or `27x17`)."""
 
     def __init__(
         self,
         cfg: "PolicyConfig",
     ) -> None:
         super().__init__()
-        self.rows = 14
-        self.cols = 9
+        self.rows = int(cfg.grid_rows)
+        self.cols = int(cfg.grid_cols)
         self.cells = self.rows * self.cols
-        assert cfg.grid_cells == self.cells, f"expected 126 cells, got {cfg.grid_cells}"
+        assert cfg.grid_cells == self.cells, (
+            f"expected {self.cells} cells ({self.rows}x{self.cols}), got {cfg.grid_cells}"
+        )
 
         self.self_off = cfg.self_grid_offset
         self.ally_off = cfg.ally_grid_offset
@@ -119,16 +121,18 @@ class _SpatialBoardEncoder(nn.Module):
 class _SpatialBoardEncoderV2(nn.Module):
     """Per-lane shared 2D ResNet + learned Unit-ID & Buff embeddings + live-combat cross-lane fusion.
 
-    Runs a shared 4-block ResNet independently over each lane `(self, ally, enemy1, enemy2)`
-    so `self` cell features have zero cross-lane tile contamination and a full 14x9 receptive field.
+    Runs a shared ResNet independently over each lane `(self, ally, enemy1, enemy2)`
+    on either full-tile (`14x9`, v2+) or half-tile (`27x17`, v3) grids.
     """
 
     def __init__(self, cfg: "PolicyConfig") -> None:
         super().__init__()
-        self.rows = 14
-        self.cols = 9
+        self.rows = int(cfg.grid_rows)
+        self.cols = int(cfg.grid_cols)
         self.cells = self.rows * self.cols
-        assert cfg.grid_cells == self.cells, f"expected 126 cells, got {cfg.grid_cells}"
+        assert cfg.grid_cells == self.cells, (
+            f"expected {self.cells} cells ({self.rows}x{self.cols}), got {cfg.grid_cells}"
+        )
 
         self.num_fighters = cfg.num_fighters
         self.self_off = cfg.self_grid_offset
@@ -388,8 +392,8 @@ class _PlacedTowerEntityEncoder(nn.Module):
 
     def __init__(self, cfg: "PolicyConfig") -> None:
         super().__init__()
-        self.rows = 14
-        self.cols = 9
+        self.rows = int(cfg.grid_rows)
+        self.cols = int(cfg.grid_cols)
         self.cells = self.rows * self.cols
         self.total_tiles = 4 * self.cells
         self.max_entities = min(int(cfg.max_entities), self.total_tiles)
@@ -489,6 +493,9 @@ class PolicyConfig:
     num_king_researches: int
     num_abilities: int
     grid_cells: int = 126
+    grid_rows: int = 14
+    grid_cols: int = 9
+    half_tile: bool = False
     max_towers: int = 64
     num_action_types: int = len(ActionType)
     hidden_dim: int = 256
@@ -548,7 +555,10 @@ class PolicyConfig:
     ) -> "PolicyConfig":
         info = bridge.vocab_info()
         layout = bridge.obs_layout()
+        grid_rows = int(info.get("grid_rows", 14))
+        grid_cols = int(info.get("grid_cols", 9))
         grid_cells = int(info["grid_cells"])
+        half_tile = bool(info.get("half_tile", grid_cells == 459))
         nf = len(info["fighters"])
         nv = len(info["variants"])
         ns = len(info["spells"])
@@ -562,6 +572,9 @@ class PolicyConfig:
             num_king_researches=len(info["king_researches"]),
             num_abilities=len(info["tower_abilities"]),
             grid_cells=grid_cells,
+            grid_rows=grid_rows,
+            grid_cols=grid_cols,
+            half_tile=half_tile,
             max_towers=int(info["max_towers"]),
             num_action_types=int(info["action_type_count"]),
             hidden_dim=hidden_dim,
@@ -1840,6 +1853,129 @@ class Ltd2ActorCritic(nn.Module):
             self.encode(obs, unit_id_grid=unit_id_grid, extras=extras)
         )
         return self.kl_action_type_from_logits(cur_logits, ref_lp, masks["action_types"], has_v)
+
+
+def transfer_v2_to_v3_weights(
+    src: Ltd2ActorCritic,
+    dst_cfg: PolicyConfig,
+    device: torch.device | str | None = None,
+) -> Ltd2ActorCritic:
+    """Warm-starts a `v3` half-tile (`27x17 = 459`) model from a trained `v2+` (`14x9 = 126`) model.
+
+    Because `27 = 2*14 - 1` and `17 = 2*9 - 1`, `align_corners=True` bilinear interpolation maps
+    every full-tile `(r, c)` exactly onto even half-tile `(2*r, 2*c)` while smoothly interpolating
+    the intermediate half-tile offsets. All shared trunk, CNN, Entity Transformer, wave-history,
+    and non-cell head weights copy verbatim.
+    """
+    scfg = src.cfg
+    if (scfg.grid_rows, scfg.grid_cols) != (14, 9):
+        raise ValueError(
+            f"transfer_v2_to_v3_weights expects a 14x9 source model, got {scfg.grid_rows}x{scfg.grid_cols}"
+        )
+    if (dst_cfg.grid_rows, dst_cfg.grid_cols) != (27, 17):
+        raise ValueError(
+            f"transfer_v2_to_v3_weights expects a 27x17 destination config, got {dst_cfg.grid_rows}x{dst_cfg.grid_cols}"
+        )
+    target_dev = next(src.parameters()).device if device is None else torch.device(device)
+    dst = Ltd2ActorCritic(dst_cfg).to(target_dev)
+
+    src_sd = src.state_dict()
+    dst_sd = dst.state_dict()
+
+    with torch.no_grad():
+        for k, v in src_sd.items():
+            if k in dst_sd and dst_sd[k].shape == v.shape:
+                dst_sd[k].copy_(v.to(device=target_dev, dtype=dst_sd[k].dtype))
+
+        # 1. Transfer `input_proj` (`Sequential(LayerNorm(obs_dim), Linear(obs_dim, H))`):
+        #    - `input_proj.0.weight` & `input_proj.0.bias`: `(obs_dim,)` -> `(obs_dim_v3,)`
+        #    - `input_proj.1.weight`: `(H, obs_dim)` -> `(H, obs_dim_v3)`
+        s_blocks = [
+            (scfg.self_grid_offset, scfg.grid_cells * 5, 5),
+            (scfg.ally_grid_offset, scfg.grid_cells * 4, 4),
+            (scfg.enemy1_grid_offset, scfg.grid_cells * 3, 3),
+            (scfg.enemy2_grid_offset, scfg.grid_cells * 3, 3),
+        ]
+        d_blocks = [
+            (dst_cfg.self_grid_offset, dst_cfg.grid_cells * 5, 5),
+            (dst_cfg.ally_grid_offset, dst_cfg.grid_cells * 4, 4),
+            (dst_cfg.enemy1_grid_offset, dst_cfg.grid_cells * 3, 3),
+            (dst_cfg.enemy2_grid_offset, dst_cfg.grid_cells * 3, 3),
+        ]
+
+        def _transfer_obs_axis(w_src_2d: torch.Tensor) -> torch.Tensor:
+            """Transfers `(R, obs_dim_v2)` -> `(R, obs_dim_v3)` preserving full-tile columns exactly."""
+            rows_r = w_src_2d.shape[0]
+            w_dst_2d = torch.zeros(
+                (rows_r, dst_cfg.obs_dim), dtype=torch.float32, device=target_dev
+            )
+            s_cur = 0
+            d_cur = 0
+            for (s_off, s_len, ch), (d_off, d_len, _) in zip(s_blocks, d_blocks):
+                pre_s = s_off - s_cur
+                pre_d = d_off - d_cur
+                assert pre_s == pre_d and pre_s >= 0, (
+                    f"non-grid obs slice mismatch before grid offset: {pre_s} vs {pre_d}"
+                )
+                if pre_s > 0:
+                    w_dst_2d[:, d_cur:d_off].copy_(w_src_2d[:, s_cur:s_off])
+                g_src = w_src_2d[:, s_off : s_off + s_len].view(rows_r, 14, 9, ch)
+                g_src_4d = g_src.permute(0, 3, 1, 2).reshape(rows_r * ch, 1, 14, 9)
+                g_dst_4d = F.interpolate(
+                    g_src_4d, size=(27, 17), mode="bilinear", align_corners=True
+                )
+                g_dst = (
+                    g_dst_4d.view(rows_r, ch, 27, 17)
+                    .permute(0, 2, 3, 1)
+                    .reshape(rows_r, d_len)
+                )
+                w_dst_2d[:, d_off : d_off + d_len].copy_(g_dst)
+                s_cur = s_off + s_len
+                d_cur = d_off + d_len
+
+            rem_s = scfg.obs_dim - s_cur
+            rem_d = dst_cfg.obs_dim - d_cur
+            assert rem_s == rem_d and rem_s >= 0, (
+                f"trailing non-grid obs slice mismatch: {rem_s} vs {rem_d}"
+            )
+            if rem_s > 0:
+                w_dst_2d[:, d_cur:].copy_(w_src_2d[:, s_cur:])
+            return w_dst_2d
+
+        # Match LayerNorm output scale across the sparser 459-cell obs vector:
+        # adding empty zero cells reduces std(obs) by ~sqrt(obs_dim_v2 / obs_dim_v3).
+        ln_scale = math.sqrt(float(scfg.obs_dim) / float(dst_cfg.obs_dim))
+        if "input_proj.0.weight" in src_sd and "input_proj.0.weight" in dst_sd:
+            ln_w = _transfer_obs_axis(src_sd["input_proj.0.weight"].float().to(target_dev).unsqueeze(0)).squeeze(0)
+            dst_sd["input_proj.0.weight"].copy_(
+                (ln_w * ln_scale).to(dtype=dst_sd["input_proj.0.weight"].dtype)
+            )
+        if "input_proj.0.bias" in src_sd and "input_proj.0.bias" in dst_sd:
+            ln_b = _transfer_obs_axis(src_sd["input_proj.0.bias"].float().to(target_dev).unsqueeze(0)).squeeze(0)
+            dst_sd["input_proj.0.bias"].copy_(ln_b.to(dtype=dst_sd["input_proj.0.bias"].dtype))
+        if "input_proj.1.weight" in src_sd and "input_proj.1.weight" in dst_sd:
+            lin_w = _transfer_obs_axis(src_sd["input_proj.1.weight"].float().to(target_dev))
+            dst_sd["input_proj.1.weight"].copy_(lin_w.to(dtype=dst_sd["input_proj.1.weight"].dtype))
+
+        # 2. Transfer `build_cell_head` (126 -> 459) via exact align_corners bilinear upsampling.
+        if "build_cell_head.weight" in src_sd and "build_cell_head.weight" in dst_sd:
+            bw_src = src_sd["build_cell_head.weight"].float().to(target_dev)  # (126, H)
+            h_dim = bw_src.shape[1]
+            bw_4d = bw_src.view(14, 9, h_dim).permute(2, 0, 1).unsqueeze(0)  # (1, H, 14, 9)
+            bw_up = F.interpolate(bw_4d, size=(27, 17), mode="bilinear", align_corners=True)
+            bw_dst = bw_up.squeeze(0).permute(1, 2, 0).reshape(459, h_dim)
+            dst_sd["build_cell_head.weight"].copy_(
+                bw_dst.to(dtype=dst_sd["build_cell_head.weight"].dtype)
+            )
+        if "build_cell_head.bias" in src_sd and "build_cell_head.bias" in dst_sd:
+            bb_src = src_sd["build_cell_head.bias"].float().to(target_dev).view(1, 1, 14, 9)
+            bb_up = F.interpolate(bb_src, size=(27, 17), mode="bilinear", align_corners=True)
+            dst_sd["build_cell_head.bias"].copy_(
+                bb_up.reshape(459).to(dtype=dst_sd["build_cell_head.bias"].dtype)
+            )
+
+    dst.load_state_dict(dst_sd)
+    return dst
 
 
 def save_checkpoint(path: str | Path, model: Ltd2ActorCritic, extra: dict[str, Any] | None = None) -> None:

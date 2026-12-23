@@ -1,8 +1,10 @@
 from pathlib import Path
 
 import pytest
+import torch
 
 import ltd2_env_rs
+from ltd2_rl.action_codec import ActionType
 from ltd2_rl.model import Ltd2ActorCritic, PolicyConfig, save_checkpoint
 from ltd2_rl.visualizer import VisualizerConfig, export_nn_visualizer
 
@@ -12,6 +14,7 @@ HAS_MAP = MAP_DIR.exists()
 
 @pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
 def test_export_nn_visualizer_v2_smoke(tmp_path: Path) -> None:
+    torch.manual_seed(42)
     bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
     cfg_m = PolicyConfig.v2_from_bridge(
         bridge,
@@ -26,6 +29,11 @@ def test_export_nn_visualizer_v2_smoke(tmp_path: Path) -> None:
         aux_leak_head=True,
     )
     m = Ltd2ActorCritic(cfg_m)
+    # Deterministic argmax on a random-init model has a 50% chance of picking Pass over ChooseVariant
+    # on wave 1 and passing the entire 3-wave episode; bias non-pass actions for hermetic testing.
+    with torch.no_grad():
+        m.action_type_head.bias[int(ActionType.CHOOSE_VARIANT)] = 2.0
+        m.action_type_head.bias[int(ActionType.BUILD)] = 2.0
     ckpt = tmp_path / "tiny_v2.pt"
     save_checkpoint(ckpt, m, extra={"update": 1})
 
