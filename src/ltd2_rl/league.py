@@ -59,11 +59,13 @@ class OpponentPool:
         name: str,
         ckpt_path: str | Path,
         protected: set[str] | None = None,
+        elo: float | None = None,
     ) -> None:
         path_str = str(ckpt_path)
+        snap_elo = self.learner_elo if elo is None else float(elo)
         if name in self.entries:
             self.entries[name].ckpt_path = path_str
-            self.entries[name].elo = self.learner_elo
+            self.entries[name].elo = snap_elo
             self._model_cache.pop(name, None)
             return
 
@@ -87,7 +89,7 @@ class OpponentPool:
         self.entries[name] = OpponentEntry(
             name=name,
             ckpt_path=path_str,
-            elo=self.learner_elo,
+            elo=snap_elo,
         )
         self._snapshot_order.append(name)
 

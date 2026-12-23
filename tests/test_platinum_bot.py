@@ -291,3 +291,48 @@ def test_full_action_kl_regularizes_subheads_and_drop_truncated(tmp_path: Path) 
     _, hist = train_ppo(cfg)
     assert len(hist) == 1
     assert hist[0]["samples"] > 0
+
+
+@pytest.mark.skipif(not HAS_MAP, reason="extracted map directory not present")
+def test_ppo_seeds_elo_from_init_and_league_ckpts(tmp_path: Path) -> None:
+    from ltd2_rl.model import save_checkpoint
+
+    bridge = ltd2_env_rs.EnvBridge(str(MAP_DIR))
+    cfg_m = PolicyConfig.from_bridge(bridge, hidden_dim=64, num_blocks=1, use_spatial=False)
+    m = Ltd2ActorCritic(cfg_m)
+    init_path = tmp_path / "champ.pt"
+    spar_path = tmp_path / "spar.pt"
+    save_checkpoint(init_path, m, extra={"learner_elo": 1525.0})
+    save_checkpoint(spar_path, m, extra={"learner_elo": 1460.0})
+
+    run_dir = tmp_path / "seeded_elo_run"
+    cfg = PPOConfig(
+        map_dir=str(MAP_DIR),
+        mode="2v2",
+        num_envs=2,
+        rollout_steps=16,
+        total_updates=1,
+        minibatch_size=16,
+        ppo_epochs=1,
+        max_waves=3,
+        hidden_dim=64,
+        num_blocks=1,
+        use_spatial=False,
+        init_ckpt=str(init_path),
+        league_ckpts=(str(spar_path),),
+        self_play_prob=1.0,
+        league_prob=0.0,
+        heuristic_prob=0.0,
+        eval_every=0,
+        snapshot_every=0,
+        run_dir=str(run_dir),
+        log_every=1,
+        device="cpu",
+        num_threads=2,
+    )
+    _, hist = train_ppo(cfg)
+    assert hist[0]["learner_elo"] == pytest.approx(1525.0)
+    loaded = OpponentPool.load(run_dir / "league.json")
+    assert loaded.learner_elo == pytest.approx(1525.0)
+    assert loaded.entries["init_anchor"].elo == pytest.approx(1525.0)
+    assert loaded.entries["sparring_0_spar"].elo == pytest.approx(1460.0)

@@ -290,6 +290,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     best_eval_bc_wr = -1.0
     best_eval_plat_wr = -1.0
     resumed_opt_state: dict[str, Any] | None = None
+    init_extra: dict[str, Any] = {}
 
     if cfg.resume and latest_path is not None and latest_path.exists():
         model, extra = load_checkpoint(latest_path, device=dev)
@@ -300,7 +301,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         best_eval_plat_wr = float(extra.get("best_eval_plat_wr", -1.0))
         resumed_opt_state = extra.get("optimizer_state")
     elif cfg.init_ckpt:
-        model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
+        model, init_extra = load_checkpoint(cfg.init_ckpt, device=dev)
     else:
         is_v2 = cfg.arch_version == "v2"
         pol_cfg = PolicyConfig.from_bridge(
@@ -349,18 +350,32 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     ]
     was_critic_warmup = False
 
+    def _read_ckpt_elo(ckpt_path: str | Path) -> float | None:
+        try:
+            payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+            if isinstance(payload, dict):
+                raw_extra = payload.get("extra")
+                if isinstance(raw_extra, dict) and raw_extra.get("learner_elo") is not None:
+                    return float(raw_extra["learner_elo"])
+        except Exception:
+            pass
+        return None
+
     permanent_protected: set[str] = set()
     if cfg.resume and league_path is not None and league_path.exists():
         pool = OpponentPool.load(league_path, max_snapshots=cfg.max_snapshots)
     else:
         pool = OpponentPool(max_snapshots=cfg.max_snapshots)
+        if init_extra.get("learner_elo") is not None:
+            pool.learner_elo = float(init_extra["learner_elo"])
         if cfg.init_ckpt:
-            pool.add_snapshot("init_anchor", cfg.init_ckpt)
+            pool.add_snapshot("init_anchor", cfg.init_ckpt, elo=pool.learner_elo)
     for idx_lc, lc_path in enumerate(cfg.league_ckpts):
         sparring_name = f"sparring_{idx_lc}_{Path(lc_path).stem}"
         permanent_protected.add(sparring_name)
         if sparring_name not in pool.entries:
-            pool.add_snapshot(sparring_name, lc_path, protected=permanent_protected)
+            lc_elo = _read_ckpt_elo(lc_path)
+            pool.add_snapshot(sparring_name, lc_path, protected=permanent_protected, elo=lc_elo)
 
     ref_model: Ltd2ActorCritic | None = None
     if cfg.init_ckpt and (cfg.bc_kl_coef > 0.0 or cfg.eval_vs_init):
