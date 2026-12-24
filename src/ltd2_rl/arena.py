@@ -188,6 +188,8 @@ def format_action_label(
         return f"Upgrade tower #{arg0 + 1} -> {_uname(ut)}"
     if atype == int(ActionType.SELL):
         return f"Sell tower #{arg0 + 1}"
+    if atype == int(ActionType.DOWNGRADE):
+        return f"Downgrade tower #{arg0 + 1}"
     if atype == int(ActionType.TRAIN_WORKER):
         return "Train Worker"
     if atype == int(ActionType.HIRE_MERC):
@@ -255,6 +257,8 @@ class HumanArenaSession:
         self.recent_events: list[str] = []
         self.trace_saved_path: str | None = None
         self._last_recorded_hist_len = 0
+        self.auto_income: bool = False
+        self.combat_checkpoint_interval_ms: int = 2000
 
         self.new_game(
             seed=cfg.seed,
@@ -281,13 +285,16 @@ class HumanArenaSession:
             if deterministic is not None:
                 self.cfg.deterministic = bool(deterministic)
 
-            ht_kw = {"half_tile": True} if self.half_tile else {}
+            ht_kw: dict[str, Any] = {"anti_loop_exempt_slot": self.cfg.human_slot}
+            if self.half_tile:
+                ht_kw["half_tile"] = True
             self.vec = ltd2_env_rs.PyVecEnv(
                 self.cfg.map_dir,
                 mode=self.cfg.mode,
                 num_envs=1,
                 base_seed=self.cfg.seed,
                 max_waves=self.cfg.max_waves,
+                combat_checkpoint_interval_ms=self.combat_checkpoint_interval_ms,
                 auto_reset=False,
                 num_threads=1,
                 **ht_kw,
@@ -378,12 +385,67 @@ class HumanArenaSession:
         if len(self.recent_events) > 80:
             self.recent_events = self.recent_events[-80:]
 
+    def _pick_auto_income_merc_locked(self) -> int | None:
+        """Selects the highest-income legal pure-income merc (matching LTD2's IncomeSends)."""
+        if self.done or not bool(self.state["action_types"][0, int(ActionType.HIRE_MERC)]):
+            return None
+        merc_mask = self.state["mercs"][0]
+        mercs = self.vocab_info["mercs"]
+        umeta = self.vocab_info.get("unit_meta", {})
+        best_pure: tuple[int, int, int] | None = None
+        best_any: tuple[int, int, int] | None = None
+        for mi in np.flatnonzero(merc_mask):
+            m_idx = int(mi)
+            info = umeta.get(mercs[m_idx], {})
+            m_cost = int(info.get("mythium_cost", 0))
+            inc = int(info.get("income_bonus", 0))
+            if m_cost <= 0 or inc <= 0:
+                continue
+            key = (inc, -m_cost, -m_idx)
+            if inc * 10 >= m_cost * 3:
+                if best_pure is None or key > best_pure:
+                    best_pure = key
+            if best_any is None or key > best_any:
+                best_any = key
+        chosen = best_pure if best_pure is not None else best_any
+        return -chosen[2] if chosen is not None else None
+
+    def _run_auto_income_locked(self) -> None:
+        """Spends available mythium on income mercs for the human slot when Auto-Income is ON."""
+        if not self.auto_income or self.done:
+            return
+        for _ in range(16):
+            if self.done or int(self.state["current_slots"][0]) != self.cfg.human_slot:
+                break
+            m_idx = self._pick_auto_income_merc_locked()
+            if m_idx is None:
+                break
+            lbl = format_action_label(int(ActionType.HIRE_MERC), m_idx, 0, self.vocab_info)
+            self.recent_events.append(f"[You Auto-Inc] {lbl}")
+            if len(self.recent_events) > 80:
+                self.recent_events = self.recent_events[-80:]
+            self._step_one_locked(int(ActionType.HIRE_MERC), m_idx, 0)
+            self._sync_wave_snapshots_locked()
+
+    def set_auto_income(self, enabled: bool, *, include_advisor: bool = False) -> dict[str, Any]:
+        with self.lock:
+            self.auto_income = bool(enabled)
+            if self.auto_income and not self.done and int(self.state["current_slots"][0]) == self.cfg.human_slot:
+                if int(self.state["phases"][0]) == 1:
+                    self._run_auto_income_locked()
+            return self._build_payload_locked(include_advisor=include_advisor)
+
     def _advance_ai_turns_locked(self, *, skip_human_combat: bool) -> None:
         guard = 0
-        while not self.done and guard < 4000:
+        while not self.done and guard < 6000:
             cur_slot = int(self.state["current_slots"][0])
             cur_phase = int(self.state["phases"][0])
             if cur_slot == self.cfg.human_slot:
+                if cur_phase == 1 and self.auto_income:
+                    self._run_auto_income_locked()
+                    if self.done or int(self.state["current_slots"][0]) != self.cfg.human_slot:
+                        guard += 1
+                        continue
                 if skip_human_combat and cur_phase == 1:
                     self._step_one_locked(int(ActionType.PASS), 0, 0)
                     self._sync_wave_snapshots_locked()
@@ -460,6 +522,14 @@ class HumanArenaSession:
                 if len(self.recent_events) > 80:
                     self.recent_events = self.recent_events[-80:]
 
+            if atype == int(ActionType.PASS) and self.auto_income:
+                cur_phase_now = int(self.state["phases"][0])
+                rem_ms = int(view_before.get("remaining_ms", 0))
+                if cur_phase_now == 1 or (cur_phase_now == 0 and rem_ms <= 2000):
+                    self._run_auto_income_locked()
+                    if self.done:
+                        return self._build_payload_locked(include_advisor=include_advisor)
+
             self._step_one_locked(atype, arg0, arg1)
             self._sync_wave_snapshots_locked()
             self._advance_ai_turns_locked(skip_human_combat=skip_combat)
@@ -499,6 +569,12 @@ class HumanArenaSession:
         elif atype == int(ActionType.SELL):
             if not (0 <= arg0 < self.state["sell_towers"].shape[1] and bool(self.state["sell_towers"][0, arg0])):
                 raise ValueError(f"illegal sell tower {arg0}")
+        elif atype == int(ActionType.DOWNGRADE):
+            if not (
+                0 <= arg0 < self.state["downgrade_towers"].shape[1]
+                and bool(self.state["downgrade_towers"][0, arg0])
+            ):
+                raise ValueError(f"illegal downgrade tower {arg0}")
         elif atype == int(ActionType.HIRE_MERC):
             if not (0 <= arg0 < self.state["mercs"].shape[1] and bool(self.state["mercs"][0, arg0])):
                 raise ValueError(f"illegal merc {arg0}")
@@ -626,6 +702,7 @@ class HumanArenaSession:
                 item["legal_upgrades"] = up_list
                 item["legal_abilities"] = ab_list
                 item["can_sell"] = bool(self.state["sell_towers"][0, ti])
+                item["can_downgrade"] = bool(self.state["downgrade_towers"][0, ti])
                 item["can_champion"] = bool(self.state["champion_towers"][0, ti])
             out.append(item)
         return out
@@ -836,6 +913,8 @@ class HumanArenaSession:
                 else [0] * self.grid_cells,
             },
             "advisor": advisor_data,
+            "auto_income": self.auto_income,
+            "combat_interval_ms": self.combat_checkpoint_interval_ms,
             "human_action_count": len(self.human_actions),
             "trace_saved_path": self.trace_saved_path,
         }

@@ -69,17 +69,38 @@ def test_human_arena_2v2_flow_advisor_and_trace(tmp_path: Path) -> None:
     cell = next(i for i, ok in enumerate(st1["legal"]["build_cells"]) if ok)
     st2 = session.apply_human_action(int(ActionType.BUILD), roll["fighter_idx"], cell)
     assert len(st2["self"]["towers"]) == 1
+    # Human slot is exempt from RL anti-loop guard, so misclicks can be sold immediately same-wave!
+    assert st2["self"]["towers"][0]["can_sell"] is True
+    gold_before_build = st1["self"]["gold"]
+    st2_sold = session.apply_human_action(int(ActionType.SELL), 0, 0)
+    assert len(st2_sold["self"]["towers"]) == 0
+    assert st2_sold["self"]["gold"] == gold_before_build
+    # Rebuild the fighter so Wave 1 proceeds normally.
+    st2 = session.apply_human_action(int(ActionType.BUILD), roll["fighter_idx"], cell)
+    assert len(st2["self"]["towers"]) == 1
 
-    # Ready / end build and skip through combat to Wave 2 Build (or GameOver).
-    st3 = session.apply_human_action(int(ActionType.PASS), 0, 0, skip_combat=True)
+    # Step into Pre-Spawn then Wave 1 Combat (without skip_combat) to verify King upgrades are blocked mid-wave.
+    st_pre = session.apply_human_action(int(ActionType.PASS), 0, 0, skip_combat=False)
+    if not st_pre["done"] and st_pre["phase"] == "Build":
+        st_cb = session.apply_human_action(int(ActionType.PASS), 0, 0, skip_combat=False)
+    else:
+        st_cb = st_pre
+    if not st_cb["done"] and st_cb["phase"] == "Combat":
+        assert all(not k["legal"] for k in st_cb["legal"]["king"])
+        with pytest.raises(ValueError):
+            session.apply_human_action(int(ActionType.RESEARCH_KING), 0, 0)
+
+    # Skip remaining combat through to Wave 2 Build (or GameOver).
+    st3 = session.skip_to_next_build()
     assert st3["wave"] >= 2 or st3["done"]
     if not st3["done"]:
         assert len(st3["wave_snapshots"]) >= 1
         assert st3["ally"] is not None
         assert len(st3["enemies"]) == 2
 
-    # Play out remaining waves via pass + skip_combat until GameOver and verify trace saved.
-    cur = st3
+    # Toggle Auto-Income ON before finishing remaining waves and verify trace saved.
+    cur = session.set_auto_income(True)
+    assert cur["auto_income"] is True
     for _ in range(12):
         if cur["done"]:
             break

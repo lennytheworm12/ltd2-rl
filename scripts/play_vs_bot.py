@@ -332,8 +332,8 @@ ARENA_HTML = r"""<!DOCTYPE html>
           <button id="btn-redraw" style="display:none;">Redraw</button>
           <button id="btn-moneylend" style="display:none;">Moneylender</button>
           <button id="btn-skip" class="btn-skip" style="display:none;" title="Shortcut: F">Finish Wave (F)</button>
-          <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;" title="When checked, pressing Ready simulates combat all the way to the next wave's Build phase">
-            <input id="chk-autoskip" type="checkbox" /> Auto-Skip Combat
+          <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;" title="When checked, pressing Start Wave resolves combat immediately without playback ticks">
+            <input id="chk-autoskip" type="checkbox" /> Instant Combat
           </label>
           <button id="btn-ready" class="btn-ready" title="Shortcut: Space">READY / PASS (Space)</button>
         </div>
@@ -348,8 +348,11 @@ ARENA_HTML = r"""<!DOCTYPE html>
           <div id="rolls-grid" class="rolls-grid"></div>
         </div>
         <div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-            <strong>Mercenaries &amp; King Upgrades</strong>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;gap:6px;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:6px;">
+              <strong>Mercenaries &amp; King</strong>
+              <button id="btn-autoinc" style="padding:3px 7px;font-size:11px;" title="Auto-spend mythium on pure-income mercs during combat & pre-spawn (Hotkey: A)">Auto-Income: OFF</button>
+            </div>
             <div id="king-btns" style="display:flex;gap:4px;"></div>
           </div>
           <div id="merc-grid" class="merc-grid"></div>
@@ -396,6 +399,9 @@ let selectedFighterIdx = null;
 let selectedTowerIdx = null;
 let rightTab = "ally";
 let busy = false;
+let combatPaused = false;
+let combatTimer = null;
+let combatTickCount = 0;
 
 const WAVE_INFO = {
   1: "Crab — Pierce / Fortified",
@@ -430,6 +436,8 @@ function showToast(msg) {
 }
 
 async function api(path, body = null) {
+  clearTimeout(combatTimer);
+  combatTimer = null;
   busy = true;
   document.getElementById("busy-pill").style.display = "inline-block";
   try {
@@ -454,13 +462,39 @@ async function api(path, body = null) {
   } finally {
     busy = false;
     document.getElementById("busy-pill").style.display = "none";
+    scheduleCombatAutoPlay();
   }
 }
 
 async function doAction(atype, arg0 = 0, arg1 = 0) {
   if (busy || !S || S.done) return;
+  if (atype === 4) selectedTowerIdx = null;
   const skipCombat = (atype === 0) && document.getElementById("chk-autoskip").checked;
   await api("/api/action", { atype, arg0, arg1, skip_combat: skipCombat });
+}
+
+function scheduleCombatAutoPlay() {
+  clearTimeout(combatTimer);
+  combatTimer = null;
+  if (!S || S.done || S.phase !== "Combat") {
+    combatPaused = false;
+    combatTickCount = 0;
+    return;
+  }
+  if (combatPaused || busy) return;
+  combatTimer = setTimeout(async () => {
+    combatTimer = null;
+    if (busy || combatPaused || !S || S.done || S.phase !== "Combat") return;
+    combatTickCount += 1;
+    await doAction(0, 0, 0);
+  }, 380);
+}
+
+function toggleCombatPause() {
+  if (!S || S.done || S.phase !== "Combat") return;
+  combatPaused = !combatPaused;
+  render();
+  scheduleCombatAutoPlay();
 }
 
 function buildFloorHtml() {
@@ -717,13 +751,21 @@ function render() {
         <div class="lc-bar-row"><span style="width:42px;color:var(--red);">Wav ${cHp}%</span><div class="bar-track"><div class="bar-fill-e" style="width:${cHp}%"></div></div></div>
       </div>`;
     }).join("");
+    const stepSec = Math.round((S.combat_interval_ms || 2000) / 1000);
+    const statusTxt = combatPaused
+      ? `COMBAT PAUSED — Wave ${S.wave}: ${wDesc}`
+      : `LIVE COMBAT — Wave ${S.wave}: ${wDesc} (~${(combatTickCount + 1) * stepSec}s)`;
+    const subTxt = combatPaused
+      ? `Paused. Click Resume (Space) to continue playing out the wave, or Skip to Build (F).`
+      : `Playing out automatically — you can still train Workers or queue Mercs mid-wave (King upgrades are Build-phase only).`;
+    const pauseBtnLbl = combatPaused ? "Resume (Space)" : "Pause (Space)";
     cbEl.style.display = "block";
     cbEl.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
-      <div><strong style="color:var(--red);">MID-WAVE COMBAT PAUSED (5s Checkpoint) — Wave ${S.wave}: ${wDesc}</strong>
-      <div style="font-size:11px;color:var(--muted);margin-top:2px;">Spend gold/mythium on Workers, Mercs, or King now — or press <strong>Space</strong> (next 5s) / <strong>F</strong> (finish wave).</div></div>
+      <div><strong style="color:var(--red);">${statusTxt}</strong>
+      <div style="font-size:11px;color:var(--muted);margin-top:2px;">${subTxt}</div></div>
       <div style="display:flex;gap:6px;">
-        <button class="btn-ready" onclick="doAction(0,0,0)">Next 5s (Space)</button>
-        <button class="btn-skip" onclick="api('/api/skip_combat',{})">Finish Wave (F)</button>
+        <button class="btn-ready" onclick="toggleCombatPause()">${pauseBtnLbl}</button>
+        <button class="btn-skip" onclick="api('/api/skip_combat',{})">Skip to Build (F)</button>
       </div>
     </div><div class="combat-grid">${cards}</div>`;
     wbEl.style.display = "none";
@@ -796,10 +838,13 @@ function render() {
     if (selTower.can_champion) {
       html += `<button class="btn-cyan" onclick="doAction(11, ${selTower.tower_slot_idx}, 0)">Place Champion</button>`;
     }
+    if (selTower.can_downgrade) {
+      html += `<button class="btn-skip" onclick="doAction(5, ${selTower.tower_slot_idx}, 0)">Undo Upgrade</button>`;
+    }
     if (selTower.can_sell) {
       html += `<button class="btn-warn" onclick="doAction(4, ${selTower.tower_slot_idx}, 0)">Sell</button>`;
     } else {
-      html += `<button class="btn-warn" disabled title="Anti-loop rule: newly built units can be sold starting next wave (max 1 sell/wave)">Sell (next wave)</button>`;
+      html += `<button class="btn-warn" disabled>Sell</button>`;
     }
     html += `<button onclick="selectedTowerIdx=null;render();">Close</button></div></div>`;
     tbar.innerHTML = html;
@@ -823,8 +868,11 @@ function render() {
   document.getElementById("btn-redraw").style.display = S.legal.can_redraw ? "inline-block" : "none";
   document.getElementById("btn-moneylend").style.display = S.legal.can_moneylender ? "inline-block" : "none";
   document.getElementById("btn-skip").style.display = (!S.done && S.phase === "Combat") ? "inline-block" : "none";
-  document.getElementById("btn-ready").disabled = !S.legal.can_pass;
-  document.getElementById("btn-ready").textContent = S.phase === "Combat" ? "Continue Combat (Space)" : "READY / END BUILD (Space)";
+  document.getElementById("btn-ready").disabled = (S.phase !== "Combat") && !S.legal.can_pass;
+  document.getElementById("btn-ready").textContent =
+    S.phase === "Combat"
+      ? (combatPaused ? "Resume Combat (Space)" : "Pause Combat (Space)")
+      : (isPre ? `START WAVE ${S.wave} (Space)` : "READY / END BUILD (Space)");
 
   // Rolls
   const qm = (S.self.queued_mercs || []).map(m => `${m.count}x ${m.name}`).join(", ");
@@ -838,10 +886,18 @@ function render() {
     </button>`;
   }).join("");
 
-  // King buttons
+  // Auto-Income toggle button
+  const aiBtn = document.getElementById("btn-autoinc");
+  if (aiBtn) {
+    aiBtn.textContent = S.auto_income ? "Auto-Income: ON" : "Auto-Income: OFF";
+    aiBtn.className = S.auto_income ? "btn-ready" : "";
+  }
+
+  // King buttons (Build-phase only in real Legion TD 2)
+  const kingTip = S.phase === "Combat" ? ' title="King upgrades can only be purchased during the Build phase"' : "";
   document.getElementById("king-btns").innerHTML = (S.legal.king || []).map(k => {
     const shortLbl = k.label.replace("Upgrade King ", "King ");
-    return `<button class="btn-cyan" style="padding:3px 7px;font-size:11px;" ${k.legal ? "" : "disabled"} onclick="doAction(8, ${k.king_idx}, 0)">${shortLbl}</button>`;
+    return `<button class="btn-cyan" style="padding:3px 7px;font-size:11px;" ${k.legal ? "" : "disabled"}${kingTip} onclick="doAction(8, ${k.king_idx}, 0)">${shortLbl}</button>`;
   }).join("");
 
   // Mercs
@@ -901,8 +957,15 @@ document.getElementById("btn-worker").onclick = () => doAction(6, 0, 0);
 document.getElementById("btn-reroll").onclick = () => doAction(12, 0, 0);
 document.getElementById("btn-redraw").onclick = () => doAction(12, 1, 0);
 document.getElementById("btn-moneylend").onclick = () => doAction(13, 0, 0);
-document.getElementById("btn-ready").onclick = () => doAction(0, 0, 0);
+document.getElementById("btn-ready").onclick = () => {
+  if (S && S.phase === "Combat") toggleCombatPause();
+  else doAction(0, 0, 0);
+};
 document.getElementById("btn-skip").onclick = () => api("/api/skip_combat", {});
+document.getElementById("btn-autoinc").onclick = () => {
+  if (!S || busy) return;
+  api("/api/auto_income", { enabled: !S.auto_income });
+};
 document.getElementById("chk-advisor").onchange = () => api("/api/state");
 document.getElementById("chk-ranges").onchange = () => render();
 document.getElementById("btn-new").onclick = () => {
@@ -926,8 +989,13 @@ document.getElementById("btn-rand").onclick = () => {
 window.addEventListener("keydown", (e) => {
   if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "SELECT")) return;
   if (!S || S.done || busy) return;
-  if (e.code === "Space") { e.preventDefault(); if (S.legal.can_pass) doAction(0, 0, 0); }
+  if (e.code === "Space") {
+    e.preventDefault();
+    if (S.phase === "Combat") toggleCombatPause();
+    else if (S.legal.can_pass) doAction(0, 0, 0);
+  }
   else if (e.key === "w" || e.key === "W") { if (S.legal.can_train_worker) doAction(6, 0, 0); }
+  else if (e.key === "a" || e.key === "A") { api("/api/auto_income", { enabled: !S.auto_income }); }
   else if (e.key === "f" || e.key === "F") { if (S.phase === "Combat") api("/api/skip_combat", {}); }
   else if (e.key === "Escape") { selectedFighterIdx = null; selectedTowerIdx = null; render(); }
   else if (e.key >= "1" && e.key <= "6") {
@@ -1001,6 +1069,13 @@ def make_handler(session: HumanArenaSession) -> type[BaseHTTPRequestHandler]:
                     return
                 if parsed.path == "/api/skip_combat":
                     payload = session.skip_to_next_build(include_advisor=adv)
+                    self._send_json(HTTPStatus.OK, payload)
+                    return
+                if parsed.path == "/api/auto_income":
+                    payload = session.set_auto_income(
+                        bool(body.get("enabled", False)),
+                        include_advisor=adv,
+                    )
                     self._send_json(HTTPStatus.OK, payload)
                     return
                 if parsed.path == "/api/new_game":
