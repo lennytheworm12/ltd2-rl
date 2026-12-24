@@ -109,12 +109,30 @@ ARENA_HTML = r"""<!DOCTYPE html>
     display: grid; gap: 2px; background: #0a0f18; padding: 4px;
     border-radius: 8px; border: 1px solid var(--border); user-select: none;
   }
+  .lane-grid.half-tile { gap: 1px; padding: 3px; }
   .cell {
     aspect-ratio: 1 / 1; min-height: 22px; border-radius: 4px;
     background: #141e2e; border: 1px solid #1d2b40; position: relative;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
     font-size: 9px; line-height: 1.05; text-align: center; overflow: hidden;
   }
+  .lane-grid.half-tile .cell {
+    min-height: 16px; border-radius: 3px; font-size: 7px; line-height: 1.0;
+  }
+  .lane-grid.half-tile .cell.half-off {
+    background: #101826; border-color: #182336;
+  }
+  .lane-grid.half-tile .cell.build-legal {
+    background: rgba(61,220,132,0.13); border-color: rgba(61,220,132,0.38);
+  }
+  .lane-grid.half-tile .cell.build-legal.half-off {
+    background: rgba(72,209,240,0.12); border-color: rgba(72,209,240,0.38);
+  }
+  .lane-grid.half-tile .cell.build-legal:hover {
+    background: rgba(61,220,132,0.42); border-color: var(--green);
+  }
+  .lane-grid.half-tile .cell.occupied { overflow: visible; z-index: 3; }
+  .lane-grid.half-tile .cell .sub-val { font-size: 6px; }
   .cell.build-legal {
     background: rgba(61,220,132,0.14); border-color: rgba(61,220,132,0.45); cursor: pointer;
   }
@@ -370,6 +388,8 @@ async function doAction(atype, arg0 = 0, arg1 = 0) {
 
 function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
   const el = document.getElementById(containerId);
+  const isHalf = cols === 17;
+  el.classList.toggle("half-tile", isHalf);
   el.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
   const byCell = new Map();
   for (const t of towers) byCell.set(t.cell, t);
@@ -380,14 +400,18 @@ function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
       const idx = r * cols + c;
       const div = document.createElement("div");
       div.className = "cell";
+      if (isHalf && (r % 2 === 1 || c % 2 === 1)) div.classList.add("half-off");
       const t = byCell.get(idx);
       if (t) {
         div.classList.add("occupied", t.is_melee ? "melee" : "ranged");
         if (interactive && selectedTowerIdx === t.tower_slot_idx) div.classList.add("selected");
         const upgMark = (interactive && t.legal_upgrades && t.legal_upgrades.length > 0)
           ? '<span class="upg-dot">↑</span>' : '';
-        div.innerHTML = `${upgMark}<span>${t.short}</span><span class="sub-val">${t.value}</span>`;
-        div.title = `${t.name} (val ${t.value})\nHP ${Math.round(t.hp)} | DPS ${t.dps.toFixed(1)} | ${t.attack_type}/${t.armor_type} | Range ${t.range}` +
+        const disp = isHalf ? t.short.slice(0, 4) : t.short;
+        div.innerHTML = `${upgMark}<span>${disp}</span><span class="sub-val">${t.value}</span>`;
+        const gx = (0.5 + c * (isHalf ? 0.5 : 1.0)).toFixed(1);
+        const gz = (13.5 - r * (isHalf ? 0.5 : 1.0)).toFixed(1);
+        div.title = `${t.name} @ (${gx}, ${gz}) | val ${t.value}\nHP ${Math.round(t.hp)} | DPS ${t.dps.toFixed(1)} | ${t.attack_type}/${t.armor_type} | Range ${t.range}` +
           (t.buffs && t.buffs.length ? `\nBuffs: ${t.buffs.join(", ")}` : "");
         if (interactive) {
           div.onclick = () => {
@@ -398,7 +422,9 @@ function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
         }
       } else if (interactive && selectedFighterIdx !== null && legalCells && legalCells[idx]) {
         div.classList.add("build-legal");
-        div.title = `Build at row ${r}, col ${c}`;
+        const gx = (0.5 + c * (isHalf ? 0.5 : 1.0)).toFixed(1);
+        const gz = (13.5 - r * (isHalf ? 0.5 : 1.0)).toFixed(1);
+        div.title = `Build at (${gx}, ${gz})${isHalf && (r%2===1||c%2===1) ? " [half-tile offset]" : ""}`;
         div.onclick = () => {
           const fi = selectedFighterIdx;
           doAction(2, fi, idx);
