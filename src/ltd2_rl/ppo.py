@@ -1588,8 +1588,13 @@ def evaluate_vs_platinum(
     deterministic: bool = True,
     use_amp: bool = False,
     num_threads: int | None = None,
+    opponent_bonus_income: int = 0,
 ) -> dict[str, Any]:
-    """Evaluates `model` against Rust `PlatinumBot` equally from West and East sides."""
+    """Evaluates `model` against Rust `PlatinumBot` equally from West and East sides.
+
+    Setting `opponent_bonus_income` reproduces official Legion TD 2 higher bot tiers
+    (`SetupBots.cs`: Diamond=+10, Expert=+20, Master=+30, Senior Master=+40, Grandmaster=+50).
+    """
     dev = _select_device(device)
     if dev.type == "cuda":
         torch.set_float32_matmul_precision("high")
@@ -1599,81 +1604,107 @@ def evaluate_vs_platinum(
         else contextlib.nullcontext()
     )
     model = model.to(dev).eval()
-    ht_kw = {"half_tile": True} if model.cfg.half_tile else {}
-    vec = ltd2_env_rs.PyVecEnv(
-        map_dir,
-        mode=mode,
-        num_envs=games,
-        base_seed=base_seed,
-        max_waves=max_waves,
-        auto_reset=False,
-        num_threads=num_threads,
-        **ht_kw,
-    )
-    state = vec.reset_all()
-    done_flags = np.zeros(games, dtype=bool)
-    winners = np.zeros(games, dtype=np.int8)
-    policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
-
-    guard = 0
     obs_dt = torch.bfloat16 if (use_amp and dev.type == "cuda") else torch.float32
-    all_idx = np.arange(games, dtype=np.int64)
-    while not bool(done_flags.all()) and guard < 15_000:
-        obs_t = torch.from_numpy(np.ascontiguousarray(state["obs"])).to(
-            device=dev, dtype=obs_dt, non_blocking=True
+
+    def _run_side(n_games: int, policy_is_west: bool, seed_start: int) -> tuple[int, int, int, list[int]]:
+        if n_games <= 0:
+            return 0, 0, 0, []
+        extra_kw: dict[str, Any] = {}
+        if model.cfg.half_tile:
+            extra_kw["half_tile"] = True
+        if opponent_bonus_income != 0:
+            if policy_is_west:
+                extra_kw["starting_income_east"] = int(opponent_bonus_income)
+            else:
+                extra_kw["starting_income_west"] = int(opponent_bonus_income)
+        vec = ltd2_env_rs.PyVecEnv(
+            map_dir,
+            mode=mode,
+            num_envs=n_games,
+            base_seed=seed_start,
+            max_waves=max_waves,
+            auto_reset=False,
+            num_threads=num_threads,
+            **extra_kw,
         )
-        extras_t = v2_extras_np_to_torch(state, dev)
-        masks_t = LazyMaskProvider(state, all_idx, dev)
-        with torch.inference_mode(), amp_ctx:
-            at_t, a0_t, a1_t, _, _, _ = model.act(
-                obs_t, masks_t, deterministic=deterministic, need_entropy=False, extras=extras_t
+        state = vec.reset_all()
+        done_flags = np.zeros(n_games, dtype=bool)
+        winners = np.zeros(n_games, dtype=np.int8)
+        term_waves = np.zeros(n_games, dtype=np.int32)
+        all_idx = np.arange(n_games, dtype=np.int64)
+        guard = 0
+        while not bool(done_flags.all()) and guard < 15_000:
+            obs_t = torch.from_numpy(np.ascontiguousarray(state["obs"])).to(
+                device=dev, dtype=obs_dt, non_blocking=True
             )
+            extras_t = v2_extras_np_to_torch(state, dev)
+            masks_t = LazyMaskProvider(state, all_idx, dev)
+            with torch.inference_mode(), amp_ctx:
+                at_t, a0_t, a1_t, _, _, _ = model.act(
+                    obs_t, masks_t, deterministic=deterministic, need_entropy=False, extras=extras_t
+                )
 
-        act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
-        at_np = act_cpu[:, 0].astype(np.uint8)
-        a0_np = act_cpu[:, 1].astype(np.int32)
-        a1_np = act_cpu[:, 2].astype(np.int32)
-        p_at, p_a0, p_a1 = vec.platinum_actions()
+            act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+            at_np = act_cpu[:, 0].astype(np.uint8)
+            a0_np = act_cpu[:, 1].astype(np.int32)
+            a1_np = act_cpu[:, 2].astype(np.int32)
+            p_at, p_a0, p_a1 = vec.platinum_actions()
 
-        slots = state["current_slots"]
-        for i in range(games):
-            if done_flags[i]:
-                at_np[i] = 0
-                a0_np[i] = 0
-                a1_np[i] = 0
-                continue
-            slot_west = int(slots[i]) <= 4
-            if slot_west != bool(policy_west[i]):
-                at_np[i] = p_at[i]
-                a0_np[i] = p_a0[i]
-                a1_np[i] = p_a1[i]
+            slots = state["current_slots"]
+            for i in range(n_games):
+                if done_flags[i]:
+                    at_np[i] = 0
+                    a0_np[i] = 0
+                    a1_np[i] = 0
+                    continue
+                slot_west = int(slots[i]) <= 4
+                if slot_west != policy_is_west:
+                    at_np[i] = p_at[i]
+                    a0_np[i] = p_a0[i]
+                    a1_np[i] = p_a1[i]
 
-        state = vec.step_all(at_np, a0_np, a1_np)
-        newly_done = state["dones"] & (~done_flags)
-        if newly_done.any():
-            winners = np.where(newly_done, state["winners"], winners)
-            done_flags |= newly_done
-        guard += 1
+            state = vec.step_all(at_np, a0_np, a1_np)
+            newly_done = state["dones"] & (~done_flags)
+            if newly_done.any():
+                winners = np.where(newly_done, state["winners"], winners)
+                tw = state.get("terminal_waves", state["waves"])
+                term_waves = np.where(newly_done, tw, term_waves)
+                done_flags |= newly_done
+            guard += 1
 
-    policy_wins = 0
-    policy_losses = 0
-    draws = 0
-    for i in range(games):
-        w = int(winners[i])
-        if w == 0:
-            draws += 1
-        elif (w == 1 and policy_west[i]) or (w == -1 and not policy_west[i]):
-            policy_wins += 1
-        else:
-            policy_losses += 1
+        wins = losses = draws = 0
+        for i in range(n_games):
+            w = int(winners[i])
+            if w == 0:
+                draws += 1
+            elif (w == 1 and policy_is_west) or (w == -1 and not policy_is_west):
+                wins += 1
+            else:
+                losses += 1
+        return wins, losses, draws, [int(x) for x in term_waves.tolist()]
+
+    n_west = (games + 1) // 2
+    n_east = games - n_west
+    w_w, l_w, d_w, tw_w = _run_side(n_west, True, base_seed)
+    w_e, l_e, d_e, tw_e = _run_side(n_east, False, base_seed + n_west)
+    policy_wins = w_w + w_e
+    policy_losses = l_w + l_e
+    draws = d_w + d_e
+    all_waves = tw_w + tw_e
 
     return {
         "games": games,
         "mode": mode,
+        "opponent_bonus_income": int(opponent_bonus_income),
         "wins": policy_wins,
         "losses": policy_losses,
         "draws": draws,
         "win_rate": policy_wins / max(1, games),
+        "west_wins": w_w,
+        "west_games": n_west,
+        "east_wins": w_e,
+        "east_games": n_east,
+        "avg_wave": float(np.mean(all_waves)) if all_waves else 0.0,
     }
 
 

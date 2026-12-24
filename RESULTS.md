@@ -15,7 +15,26 @@ Trained weights and interactive replay viewers are published as GitHub Release a
 
 ---
 
-## Estimated Real-Ladder Elo
+## Official Bot Boss Rush Exhibition & Human Exploitability Audit
+
+In official Legion TD 2 (`SetupBots.cs`), AI tiers above Hard (`PlatinumBot`) run the identical `BotDifficulty.Hard` brain with a flat Wave-1 starting income handicap (`Diamond +10`, `Expert +20`, `Master +30`, `Senior Master +40`, `Grandmaster +50`). Evaluating `u=300` (`snap_upd_00300.pt`, deterministic, fresh seeds `9000–11031`, 32 symmetric `2v2` games per tier, Build-only King upgrades enforced) via `scripts/eval_boss_rush.py`:
+
+| Opponent Tier | Wave-1 Income Handicap | `u=300` Win Rate (32g sym) | West / East Split | Avg End Wave |
+|---|---:|---:|---:|---:|
+| **PlatinumBot** (`Hard`) | `+0` | **62.5%** (20W–11L–1D) | W: 7/16 · E: 13/16 | 13.9 |
+| **DiamondBot** (`Insane`) | `+10` | **65.6%** (21W–10L–1D) | W: 10/16 · E: 11/16 | 12.3 |
+| **ExpertBot** (`Expert`) | `+20` | **50.0%** (16W–16L–0D) | W: 7/16 · E: 9/16 | 13.5 |
+
+> [!NOTE]
+> **Bot Elo vs. Human Exploitability:** Against scripted game bots, `u=300` legitimately beats `DiamondBot (+10)` and goes even with `ExpertBot (+20)` (extrapolated ~2,000+ vs. `PlatinumBot`'s ~1,800 anchor). However, interactive human-vs-bot `2v2` playtesting (`You + NN Ally vs 2x NN`) proved that **`u=300` is NOT yet unexploitable 2,000 human Elo** — a ~1,600+ Elo human beat it by exploiting two clear blind spots:
+> 1. **Hard ~9-worker ceiling:** The NN stops pushing workers around Wave 8 (`9.0` workers flat W8→W17, dumping all gold into overbuilding to ~4,855 value), allowing a human going greedy econ (`17` workers by W10, `29.2` by W15) to massively outscale it.
+> 2. **Snail/Brute spam instead of T3 power sends:** Even at `280–320` mythium on W15–W17, `u=300` spams Brutes and hits the 8-Snail stock cap rather than saving for `Mimic / Pack Leader / Safety Mole / Witch / Four Eyes / Needler / Siege Ram`.
+>
+> Closing this bot-vs-human exploitability gap is the primary goal of **`v3`** (AlphaStar Exploiters + `27×17` half-tile grid + GM placement prior).
+
+---
+
+## Estimated Real-Ladder Elo (vs. `PlatinumBot` Anchor)
 
 The official Legion TD 2 `Hard` AI (`PlatinumBot`) is calibrated around **~1,775–1,824 Elo** (~1,800 midpoint) under fair-play rules. Using the standard Elo expectation formula $\Delta\text{Elo} = -400 \log_{10}(1/p - 1)$:
 
