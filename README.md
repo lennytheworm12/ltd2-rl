@@ -2,8 +2,8 @@
 
 Public Reinforcement Learning, Behavior Cloning, and Self-Play League framework for **Legion TD 2** (`1v1` and `2v2`), built on top of the `ltd2_env_rs` Rust simulation extension.
 
-> **Latest Published Champion (`v2+` Phase 2, `u=260`):**
-> **68.8%** deterministic win rate (32 games) & **72–78%** rolling EMA across **13,300+ games** vs official fair-play **`PlatinumBot`** (~1800 Elo) — estimated **~1,970–2,050 Diamond Elo** strictly fair-play.
+> **Latest Published Champion (`v2+` Phase 2 Final, `u=300`):**
+> **78.1%** deterministic win rate (25W–7L, 32 games) & **79.6%** rolling EMA across **14,499 games** vs official fair-play **`PlatinumBot`** (~1800 Elo) — estimated **~2,020–2,060 Diamond Elo** strictly fair-play.
 > See [**RESULTS.md**](RESULTS.md) for full Elo curves, league tables, and [**GitHub Releases**](https://github.com/lennytheworm12/ltd2-rl/releases) for downloadable trained policy weights (`.pt`) and interactive neural-network replay viewers.
 
 ## Architecture Highlights
@@ -30,7 +30,8 @@ Public Reinforcement Learning, Behavior Cloning, and Self-Play League framework 
 |---|---:|---:|---:|---:|---:|---:|
 | `v2+` Soft-Distill Init | 0 | 56% | ~40% | — | — | ~1720 |
 | `v2+` Phase 1 (`u=250`) | 18.4M | 93.8% | 56.2% | 56–64% | 93.8% vs BC | ~1850 |
-| **`v2+` Phase 2 (`u=260`)** *(published)* | **46.1M** | **100.0%** | **68.8%** | **68–81%** *(peak 90.1% @ u268)* | **90.6%** vs Phase 1 | **~1970–2050 (Diamond)** |
+| `v2+` Phase 2 (`u=260`) | 46.1M | 100.0% | 68.8% | 68–81% | 90.6% vs Phase 1 | ~1940–2020 |
+| **`v2+` Phase 2 Final (`u=300`)** *(published)* | **55.9M** | **100.0%** | **78.1%** *(25W–7L)* | **79.6%** *(peak 90.1% @ u268)* | **84.4%** *(96.9% @ u280)* | **~2020–2060 (Diamond)** |
 
 Full metrics, Elo staircase, emergent gameplay analysis, and throughput benchmarks are documented in [**RESULTS.md**](RESULTS.md).
 

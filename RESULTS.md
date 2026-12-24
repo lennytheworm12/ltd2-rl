@@ -10,7 +10,8 @@ Trained weights and interactive replay viewers are published as GitHub Release a
 
 | Release | Architecture | Checkpoint | `eval_plat` (32g det) | Rolling `plat_ema` | `eval_vs_p1` (32g) | Assets |
 |---|---|---|---:|---:|---:|---|
-| **`v2plus-phase2-u260`** | `v2+` (`9.83M` params, `14×9`) | `ltd2_v2plus_phase2_u260.pt` (`u=260`, `46.1M` steps) | **68.8%** (22W–10L) | **68–81%** *(peak 90.1% @ u268)* | **90.6%** (29W–3L) | [Release Downloads](https://github.com/lennytheworm12/ltd2-rl/releases/tag/v2plus-phase2-u260) |
+| **`v2plus-phase2-u300`** *(latest)* | `v2+` (`9.83M` params, `14×9`) | `ltd2_v2plus_phase2_u300.pt` (`u=300`, `55.9M` steps) | **78.1%** (25W–7L) | **79.6%** *(14,499g; peak 90.1%)* | **84.4%** *(96.9% @ u280)* | [Release Downloads](https://github.com/lennytheworm12/ltd2-rl/releases/tag/v2plus-phase2-u300) |
+| `v2plus-phase2-u260` | `v2+` (`9.83M` params, `14×9`) | `ltd2_v2plus_phase2_u260.pt` (`u=260`, `46.1M` steps) | 68.8% (22W–10L) | 68–81% | 90.6% (29W–3L) | [Release Downloads](https://github.com/lennytheworm12/ltd2-rl/releases/tag/v2plus-phase2-u260) |
 
 ---
 
@@ -18,8 +19,8 @@ Trained weights and interactive replay viewers are published as GitHub Release a
 
 The official Legion TD 2 `Hard` AI (`PlatinumBot`) is calibrated around **~1,775–1,824 Elo** (~1,800 midpoint) under fair-play rules. Using the standard Elo expectation formula $\Delta\text{Elo} = -400 \log_{10}(1/p - 1)$:
 
-- **Deterministic 32-game eval vs `PlatinumBot`:** `68.8%` (`22W–10L` at `u=160`, `u=180`, `u=260`) → **`+137` Elo** above `PlatinumBot` (**~1,937 Elo**).
-- **Large-sample rolling match play (`13,322` games vs `PlatinumBot` in Phase 2):** steady **`70–78%`** EMA (`u=275`: **`72.6%`**, peak **`90.1%`** at `u=268`) and **`+172` to `+252` internal Elo** above `PlatinumBot`'s league rating (`1399.2` vs `1227.2`, peak `1479.8` at `u=274`) → **~1,970–2,050 Elo (Diamond)**.
+- **Deterministic 32-game eval vs `PlatinumBot` (Phase 2 Final, `u=300`):** **`78.1%`** (`25W–7L`, up from `68.8%` @ `u=260` and `71.9%` @ `u=280`) → **`+221` Elo** above `PlatinumBot` (**~2,021 Elo**).
+- **Large-sample rolling match play (`14,499` games vs `PlatinumBot` in Phase 2):** **`79.6%`** final EMA (`u=299`: `84.9%`, peak **`90.1%`** @ `u=268`) and **`+201` to `+265` internal Elo** above `PlatinumBot`'s league rating (`1436.8` vs `1235.7`, peak **`1501.3`** @ `u=290`) → **~2,020–2,060 Elo (Diamond)**.
 
 ---
 
@@ -56,22 +57,26 @@ Initialized from Phase 1's `56.2%` champion (`best_vs_platinum.pt`), annealing `
 | 180 | 26.42M | 15.09 | 1.004 | 0.0000 | 1310.4 | 60.1% | **100.0%** | **68.8%** | 75.0% |
 | 220 | 36.25M | 15.50 | 0.935 | 0.0000 | 1396.6 | **81.1%** | **100.0%** | 62.5% | 84.4% |
 | 240 | 41.17M | 15.68 | 0.951 | 0.0000 | 1370.5 | 68.6% | **100.0%** | 65.6% | 84.4% |
-| **260** | **46.09M** | **15.76** | 1.016 | 0.0000 | 1345.0 | 68.4% | **100.0%** | **68.8%** | **90.6%** |
-| 275 *(live)* | 49.77M | 15.28 | 0.992 | 0.0000 | 1399.2 *(peak 1479.8 @ u274)* | 72.6% *(peak 90.1% @ u268)* | — | — | — |
+| 260 | 46.09M | 15.76 | 1.016 | 0.0000 | 1345.0 | 68.4% | **100.0%** | 68.8% | 90.6% |
+| **280** | **51.00M** | 15.29 | **0.905** | 0.0000 | 1435.2 | 72.0% | **100.0%** | 71.9% | **96.9%** *(31W–1L)* |
+| **300 *(final)*** | **55.92M** | **15.19** | 0.959 | 0.0000 | **1436.8** *(peak 1501.3 @ u290)* | **79.6%** *(peak 90.1% @ u268)* | **100.0%** | **78.1%** *(25W–7L)* | 84.4% |
 
-### Monotonic PFSP League Staircase (Phase 2, `u=275`, `learner_elo = 1399.2`)
+### Monotonic PFSP League Staircase (Phase 2 Final, `u=300`, `learner_elo = 1436.8`)
 
 | Opponent | Games Played | Learner EMA Win Rate | Opponent Elo |
 |---|---:|---:|---:|
-| Phase 1 `snap_upd_00180` | 1,076 | **93.6%** | 1031.1 |
-| Phase 1 `snap_upd_00220` | 626 | **81.3%** | 1076.5 |
-| Phase 1 Champion (`init_anchor`) | 648 | **78.2%** *(90.6% det @ u260)* | 1074.7 |
-| Phase 2 `snap_upd_00100` | 764 | **79.7%** | 1192.1 |
-| Official `PlatinumBot` | 13,322 | **72.6%** | 1227.2 |
-| Phase 2 `snap_upd_00160` | 624 | **73.6%** | 1288.1 |
-| Phase 2 `snap_upd_00180` | 666 | **64.3%** | 1327.3 |
-| Phase 2 `snap_upd_00260` | 86 | **60.0%** | 1365.5 |
-| Phase 2 `snap_upd_00240` | 146 | **55.9%** | 1370.1 |
+| Phase 1 `snap_upd_00180` | 1,138 | **93.1%** | 1025.8 |
+| Phase 1 `snap_upd_00220` | 737 | **85.6%** | 1082.8 |
+| Official `PlatinumBot` | 14,499 | **79.6%** *(78.1% det)* | 1235.7 |
+| Phase 2 `snap_upd_00120` | 794 | **64.3%** | 1256.2 |
+| Phase 2 `snap_upd_00160` | 710 | **66.8%** | 1284.4 |
+| Phase 2 `snap_upd_00180` | 927 | **80.7%** | 1285.4 |
+| Phase 2 `snap_upd_00140` | 887 | **75.7%** | 1301.7 |
+| Phase 2 `snap_upd_00200` | 394 | **65.9%** | 1332.2 |
+| Phase 2 `snap_upd_00220` | 481 | **65.7%** | 1332.5 |
+| Phase 2 `snap_upd_00240` | 296 | **70.1%** | 1335.0 |
+| Phase 2 `snap_upd_00260` | 282 | 42.3% | 1405.3 |
+| Phase 2 `snap_upd_00280` | 92 | 44.2% | 1467.4 |
 
 ---
 
