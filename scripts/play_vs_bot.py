@@ -473,10 +473,14 @@ async function doAction(atype, arg0 = 0, arg1 = 0) {
   await api("/api/action", { atype, arg0, arg1, skip_combat: skipCombat });
 }
 
+function isCombatLikePhase(ph) {
+  return ph === "Combat" || ph === "Intermission";
+}
+
 function scheduleCombatAutoPlay() {
   clearTimeout(combatTimer);
   combatTimer = null;
-  if (!S || S.done || S.phase !== "Combat") {
+  if (!S || S.done || !isCombatLikePhase(S.phase)) {
     combatPaused = false;
     combatTickCount = 0;
     return;
@@ -484,14 +488,14 @@ function scheduleCombatAutoPlay() {
   if (combatPaused || busy) return;
   combatTimer = setTimeout(async () => {
     combatTimer = null;
-    if (busy || combatPaused || !S || S.done || S.phase !== "Combat") return;
+    if (busy || combatPaused || !S || S.done || !isCombatLikePhase(S.phase)) return;
     combatTickCount += 1;
     await doAction(0, 0, 0);
   }, 380);
 }
 
 function toggleCombatPause() {
-  if (!S || S.done || S.phase !== "Combat") return;
+  if (!S || S.done || !isCombatLikePhase(S.phase)) return;
   combatPaused = !combatPaused;
   render();
   scheduleCombatAutoPlay();
@@ -728,7 +732,7 @@ function render() {
   const cbEl = document.getElementById("combat-banner");
   const wbEl = document.getElementById("wave-banner");
   const wDesc = WAVE_INFO[S.wave] || `Wave ${S.wave}`;
-  if (!S.done && S.phase === "Combat") {
+  if (!S.done && isCombatLikePhase(S.phase)) {
     const lc = S.live_combat || {};
     const lanes = [
       { id: "1", title: "Your Lane (S1)" },
@@ -867,10 +871,10 @@ function render() {
   document.getElementById("btn-reroll").disabled = !S.legal.can_reroll;
   document.getElementById("btn-redraw").style.display = S.legal.can_redraw ? "inline-block" : "none";
   document.getElementById("btn-moneylend").style.display = S.legal.can_moneylender ? "inline-block" : "none";
-  document.getElementById("btn-skip").style.display = (!S.done && S.phase === "Combat") ? "inline-block" : "none";
-  document.getElementById("btn-ready").disabled = (S.phase !== "Combat") && !S.legal.can_pass;
+  document.getElementById("btn-skip").style.display = (!S.done && isCombatLikePhase(S.phase)) ? "inline-block" : "none";
+  document.getElementById("btn-ready").disabled = (!isCombatLikePhase(S.phase)) && !S.legal.can_pass;
   document.getElementById("btn-ready").textContent =
-    S.phase === "Combat"
+    isCombatLikePhase(S.phase)
       ? (combatPaused ? "Resume Combat (Space)" : "Pause Combat (Space)")
       : (isPre ? `START WAVE ${S.wave} (Space)` : "READY / END BUILD (Space)");
 
@@ -958,7 +962,7 @@ document.getElementById("btn-reroll").onclick = () => doAction(12, 0, 0);
 document.getElementById("btn-redraw").onclick = () => doAction(12, 1, 0);
 document.getElementById("btn-moneylend").onclick = () => doAction(13, 0, 0);
 document.getElementById("btn-ready").onclick = () => {
-  if (S && S.phase === "Combat") toggleCombatPause();
+  if (S && isCombatLikePhase(S.phase)) toggleCombatPause();
   else doAction(0, 0, 0);
 };
 document.getElementById("btn-skip").onclick = () => api("/api/skip_combat", {});
@@ -991,12 +995,12 @@ window.addEventListener("keydown", (e) => {
   if (!S || S.done || busy) return;
   if (e.code === "Space") {
     e.preventDefault();
-    if (S.phase === "Combat") toggleCombatPause();
+    if (isCombatLikePhase(S.phase)) toggleCombatPause();
     else if (S.legal.can_pass) doAction(0, 0, 0);
   }
   else if (e.key === "w" || e.key === "W") { if (S.legal.can_train_worker) doAction(6, 0, 0); }
   else if (e.key === "a" || e.key === "A") { api("/api/auto_income", { enabled: !S.auto_income }); }
-  else if (e.key === "f" || e.key === "F") { if (S.phase === "Combat") api("/api/skip_combat", {}); }
+  else if (e.key === "f" || e.key === "F") { if (isCombatLikePhase(S.phase)) api("/api/skip_combat", {}); }
   else if (e.key === "Escape") { selectedFighterIdx = null; selectedTowerIdx = null; render(); }
   else if (e.key >= "1" && e.key <= "6") {
     const r = S.self.rolls[Number(e.key) - 1];

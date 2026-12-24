@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from ltd2_rl.action_codec import ActionType
+from ltd2_rl.gm_merc import GMMercPrior, compute_gm_merc_kl
 from ltd2_rl.gm_placement import GMPlacementPrior, compute_gm_placement_kl
 from ltd2_rl.league import GOLD_OPPONENT, HEURISTIC_OPPONENT, PLATINUM_OPPONENT, OpponentPool
 from ltd2_rl.model import (
@@ -121,6 +122,13 @@ class PPOConfig:
     gm_placement_kl: float = 0.0
     gm_placement_kl_end: float = 0.0
     gm_placement_kl_decay_updates: int | None = None
+    gm_merc_prior: str | None = None
+    gm_merc_kl: float = 0.0
+    gm_merc_kl_end: float = 0.0
+    gm_merc_kl_decay_updates: int | None = None
+    pre_income_ms: int = 0
+    pool_combat_mercs: bool = False
+    reset_merc_head: bool = False
 
 
 def _select_device(device: str) -> torch.device:
@@ -352,8 +360,18 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "Loaded checkpoint uses 14x9 full-tile grid while --half-tile (27x17) was requested; "
             "run scripts/warmstart_v3.py first to convert the v2+ checkpoint to v3."
         )
+    if cfg.reset_merc_head and start_update == 0:
+        torch.nn.init.orthogonal_(model.merc_head.weight, gain=0.01)
+        torch.nn.init.zeros_(model.merc_head.bias)
+
     use_half_tile = bool(cfg.half_tile or model.cfg.half_tile)
-    half_tile_kwargs = {"half_tile": True} if use_half_tile else {}
+    env_feature_kwargs: dict[str, Any] = {}
+    if use_half_tile:
+        env_feature_kwargs["half_tile"] = True
+    if cfg.pre_income_ms > 0:
+        env_feature_kwargs["pre_income_ms"] = int(cfg.pre_income_ms)
+    if cfg.pool_combat_mercs:
+        env_feature_kwargs["pool_combat_mercs"] = True
 
     def _make_adam(lr_val: float) -> torch.optim.Optimizer:
         try:
@@ -430,6 +448,16 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             )
         gm_prior_table = gm_prior.to_torch_table(dev)
 
+    gm_merc_prior_table: torch.Tensor | None = None
+    if cfg.gm_merc_prior and (cfg.gm_merc_kl > 0.0 or cfg.gm_merc_kl_end > 0.0):
+        gm_merc = GMMercPrior.load(cfg.gm_merc_prior)
+        if gm_merc.num_mercs != model.cfg.num_mercs:
+            raise ValueError(
+                f"GMMercPrior num_mercs ({gm_merc.num_mercs}) != "
+                f"model num_mercs ({model.cfg.num_mercs})"
+            )
+        gm_merc_prior_table = gm_merc.to_torch_table(dev)
+
     ref_model: Ltd2ActorCritic | None = None
     if cfg.init_ckpt and (cfg.bc_kl_coef > 0.0 or cfg.eval_vs_init):
         ref_model, _ = load_checkpoint(cfg.init_ckpt, device=dev)
@@ -479,7 +507,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             king_hp_shaping_weight=cfg.king_hp_shaping_weight,
             auto_reset=True,
             num_threads=cfg.num_threads,
-            **half_tile_kwargs,
+            **env_feature_kwargs,
         )
         async_vec.reset_all()
     else:
@@ -492,7 +520,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             king_hp_shaping_weight=cfg.king_hp_shaping_weight,
             auto_reset=True,
             num_threads=cfg.num_threads,
-            **half_tile_kwargs,
+            **env_feature_kwargs,
         )
         state = vec.reset_all()
     n_envs = cfg.num_envs
@@ -616,6 +644,14 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             cur_gm_kl = cfg.gm_placement_kl + (cfg.gm_placement_kl_end - cfg.gm_placement_kl) * gm_frac
         else:
             cur_gm_kl = cfg.gm_placement_kl
+        if cfg.gm_merc_kl_decay_updates is not None and cfg.gm_merc_kl_decay_updates > 0:
+            if cfg.gm_merc_kl_decay_updates <= 1:
+                gmm_frac = 1.0
+            else:
+                gmm_frac = min(1.0, (eff_upd - 1) / float(cfg.gm_merc_kl_decay_updates - 1))
+            cur_gm_merc_kl = cfg.gm_merc_kl + (cfg.gm_merc_kl_end - cfg.gm_merc_kl) * gmm_frac
+        else:
+            cur_gm_merc_kl = cfg.gm_merc_kl
 
         pending: list[dict[int, dict[str, Any]]] = [{} for _ in range(n_envs)]
         active_traces: dict[tuple[int, int], list[dict[str, Any]]] = {}
@@ -1075,6 +1111,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         n_kl = 0
         gm_kl_sum = 0.0
         n_gm_kl = 0
+        gm_merc_kl_sum = 0.0
+        n_gm_merc_kl = 0
         n_mb = 0
         mb_size = min(cfg.minibatch_size, n_samples)
 
@@ -1183,6 +1221,26 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                             loss = loss + cur_gm_kl * gm_kl
                             gm_kl_sum += float(gm_kl.item())
                             n_gm_kl += 1
+                    if not in_critic_warmup and gm_merc_prior_table is not None and cur_gm_merc_kl > 0.0:
+                        m_merc = at_b[idx] == int(ActionType.HIRE_MERC)
+                        if bool(m_merc.any()):
+                            merc_extras = (
+                                {k: v[m_merc] for k, v in mb_extras.items()}
+                                if mb_extras is not None
+                                else None
+                            )
+                            h_merc = model.encode(mb_obs[m_merc], extras=merc_extras)
+                            merc_logits = model.merc_head(h_merc)
+                            gm_mkl = compute_gm_merc_kl(
+                                merc_logits,
+                                mb_masks["mercs"][m_merc],
+                                wave_b[idx][m_merc],
+                                gm_merc_prior_table,
+                                temperature=cur_temp,
+                            )
+                            loss = loss + cur_gm_merc_kl * gm_mkl
+                            gm_merc_kl_sum += float(gm_mkl.item())
+                            n_gm_merc_kl += 1
 
                 if not torch.isfinite(loss):
                     raise RuntimeError(f"non-finite PPO loss at update {upd}: {loss.item()}")
@@ -1224,6 +1282,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 max_waves=cfg.max_waves,
                 use_amp=cfg.use_amp,
                 num_threads=cfg.num_threads,
+                pre_income_ms=cfg.pre_income_ms,
+                pool_combat_mercs=cfg.pool_combat_mercs,
             )
             eval_wr = float(ev_res["win_rate"])
             pool.record_match(HEURISTIC_OPPONENT, eval_wr, k_factor=24.0)
@@ -1252,6 +1312,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     max_waves=cfg.max_waves,
                     use_amp=cfg.use_amp,
                     num_threads=cfg.num_threads,
+                    pre_income_ms=cfg.pre_income_ms,
+                    pool_combat_mercs=cfg.pool_combat_mercs,
                 )
                 eval_plat_wr = float(pl_res["win_rate"])
                 pool.record_match(PLATINUM_OPPONENT, eval_plat_wr, k_factor=24.0)
@@ -1281,6 +1343,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     max_waves=cfg.max_waves,
                     use_amp=cfg.use_amp,
                     num_threads=cfg.num_threads,
+                    pre_income_ms=cfg.pre_income_ms,
+                    pool_combat_mercs=cfg.pool_combat_mercs,
                 )
                 eval_bc_wr = float(bc_res["win_rate"])
                 if ckpt_dir is not None and eval_bc_wr >= best_eval_bc_wr:
@@ -1311,6 +1375,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                     base_seed=6500,
                     use_amp=cfg.use_amp,
                     num_threads=cfg.num_threads,
+                    pre_income_ms=cfg.pre_income_ms,
+                    pool_combat_mercs=cfg.pool_combat_mercs,
                 )
                 eval_target_wr = float(tgt_res["win_rate"])
                 if ckpt_dir is not None and eval_target_wr >= best_eval_target_wr:
@@ -1400,6 +1466,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "cur_bc_kl": float(cur_bc_kl),
             "gm_kl": gm_kl_sum / max(1, n_gm_kl) if n_gm_kl > 0 else 0.0,
             "cur_gm_kl": float(cur_gm_kl),
+            "gm_merc_kl": gm_merc_kl_sum / max(1, n_gm_merc_kl) if n_gm_merc_kl > 0 else 0.0,
+            "cur_gm_merc_kl": float(cur_gm_merc_kl),
             "cur_ent_coef": float(cur_ent_coef),
             "cur_temp": float(cur_temp),
             "lr": cur_lr,
@@ -1441,6 +1509,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             eval_bc_s = f" eval_bc={eval_bc_wr:.3f}" if eval_bc_wr is not None else ""
             eval_tgt_s = f" eval_tgt={eval_target_wr:.3f}" if eval_target_wr is not None else ""
             gm_s = f" gm_kl={rec['gm_kl']:.3f}" if n_gm_kl > 0 else ""
+            gmm_s = f" gmm_kl={rec['gm_merc_kl']:.3f}" if n_gm_merc_kl > 0 else ""
             if exploiter_target_model is not None:
                 dyn_s = f" tgt={rec['target_ema_wr']:.2f}(sp={p_self:.2f})"
             elif cfg.dynamic_opponents:
@@ -1454,7 +1523,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             print(
                 f"[ppo {cfg.mode}] upd={upd}/{cfg.total_updates} steps={total_env_steps} "
                 f"wave={rec['mean_wave']:.2f} vf={rec['vf_loss']:.4f} ent={rec['entropy']:.3f} "
-                f"kl={rec['bc_kl']:.3f}{gm_s} elo={rec['learner_elo']:.1f} "
+                f"kl={rec['bc_kl']:.3f}{gm_s}{gmm_s} elo={rec['learner_elo']:.1f} "
                 f"sps={rec['steps_per_sec']:.0f}{dyn_s}{warm_s}{eval_s}{eval_pl_s}{eval_bc_s}{eval_tgt_s}",
                 flush=True,
             )
@@ -1487,6 +1556,8 @@ def evaluate_vs_heuristic(
     deterministic: bool = True,
     use_amp: bool = False,
     num_threads: int | None = None,
+    pre_income_ms: int = 0,
+    pool_combat_mercs: bool = False,
 ) -> dict[str, Any]:
     """Evaluates `model` against Rust `HeuristicBot` equally from West and East sides."""
     dev = _select_device(device)
@@ -1498,7 +1569,13 @@ def evaluate_vs_heuristic(
         else contextlib.nullcontext()
     )
     model = model.to(dev).eval()
-    ht_kw = {"half_tile": True} if model.cfg.half_tile else {}
+    ht_kw: dict[str, Any] = {}
+    if model.cfg.half_tile:
+        ht_kw["half_tile"] = True
+    if pre_income_ms > 0:
+        ht_kw["pre_income_ms"] = int(pre_income_ms)
+    if pool_combat_mercs:
+        ht_kw["pool_combat_mercs"] = True
     vec = ltd2_env_rs.PyVecEnv(
         map_dir,
         mode=mode,
@@ -1589,6 +1666,8 @@ def evaluate_vs_platinum(
     use_amp: bool = False,
     num_threads: int | None = None,
     opponent_bonus_income: int = 0,
+    pre_income_ms: int = 0,
+    pool_combat_mercs: bool = False,
 ) -> dict[str, Any]:
     """Evaluates `model` against Rust `PlatinumBot` equally from West and East sides.
 
@@ -1612,6 +1691,10 @@ def evaluate_vs_platinum(
         extra_kw: dict[str, Any] = {}
         if model.cfg.half_tile:
             extra_kw["half_tile"] = True
+        if pre_income_ms > 0:
+            extra_kw["pre_income_ms"] = int(pre_income_ms)
+        if pool_combat_mercs:
+            extra_kw["pool_combat_mercs"] = True
         if opponent_bonus_income != 0:
             if policy_is_west:
                 extra_kw["starting_income_east"] = int(opponent_bonus_income)
@@ -1721,6 +1804,8 @@ def evaluate_vs_model(
     deterministic: bool = True,
     use_amp: bool = False,
     num_threads: int | None = None,
+    pre_income_ms: int = 0,
+    pool_combat_mercs: bool = False,
 ) -> dict[str, Any]:
     """Evaluates `model` against `opponent_model` equally from West and East sides."""
     dev = _select_device(device)
@@ -1733,7 +1818,13 @@ def evaluate_vs_model(
     )
     model = model.to(dev).eval()
     opponent_model = opponent_model.to(dev).eval()
-    ht_kw = {"half_tile": True} if model.cfg.half_tile else {}
+    ht_kw: dict[str, Any] = {}
+    if model.cfg.half_tile:
+        ht_kw["half_tile"] = True
+    if pre_income_ms > 0:
+        ht_kw["pre_income_ms"] = int(pre_income_ms)
+    if pool_combat_mercs:
+        ht_kw["pool_combat_mercs"] = True
     vec = ltd2_env_rs.PyVecEnv(
         map_dir,
         mode=mode,

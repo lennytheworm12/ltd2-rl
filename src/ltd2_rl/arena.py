@@ -285,7 +285,10 @@ class HumanArenaSession:
             if deterministic is not None:
                 self.cfg.deterministic = bool(deterministic)
 
-            ht_kw: dict[str, Any] = {"anti_loop_exempt_slot": self.cfg.human_slot}
+            ht_kw: dict[str, Any] = {
+                "anti_loop_exempt_slot": self.cfg.human_slot,
+                "pre_income_ms": 100,
+            }
             if self.half_tile:
                 ht_kw["half_tile"] = True
             self.vec = ltd2_env_rs.PyVecEnv(
@@ -441,12 +444,12 @@ class HumanArenaSession:
             cur_slot = int(self.state["current_slots"][0])
             cur_phase = int(self.state["phases"][0])
             if cur_slot == self.cfg.human_slot:
-                if cur_phase == 1 and self.auto_income:
+                if cur_phase in (1, 2) and self.auto_income:
                     self._run_auto_income_locked()
                     if self.done or int(self.state["current_slots"][0]) != self.cfg.human_slot:
                         guard += 1
                         continue
-                if skip_human_combat and cur_phase == 1:
+                if skip_human_combat and cur_phase in (1, 2):
                     self._step_one_locked(int(ActionType.PASS), 0, 0)
                     self._sync_wave_snapshots_locked()
                     guard += 1
@@ -525,7 +528,7 @@ class HumanArenaSession:
             if atype == int(ActionType.PASS) and self.auto_income:
                 cur_phase_now = int(self.state["phases"][0])
                 rem_ms = int(view_before.get("remaining_ms", 0))
-                if cur_phase_now == 1 or (cur_phase_now == 0 and rem_ms <= 2000):
+                if cur_phase_now in (1, 2) or (cur_phase_now == 0 and rem_ms <= 2000):
                     self._run_auto_income_locked()
                     if self.done:
                         return self._build_payload_locked(include_advisor=include_advisor)
@@ -536,11 +539,11 @@ class HumanArenaSession:
             return self._build_payload_locked(include_advisor=include_advisor)
 
     def skip_to_next_build(self, *, include_advisor: bool = False) -> dict[str, Any]:
-        """Passes through remaining combat checkpoints until the next Build phase or GameOver."""
+        """Passes through remaining combat/pre-income checkpoints until the next Build phase or GameOver."""
         with self.lock:
             if not self.done:
                 self._advance_ai_turns_locked(skip_human_combat=True)
-                if not self.done and int(self.state["phases"][0]) == 1:
+                if not self.done and int(self.state["phases"][0]) in (1, 2):
                     self._step_one_locked(int(ActionType.PASS), 0, 0)
                     self._sync_wave_snapshots_locked()
                     self._advance_ai_turns_locked(skip_human_combat=True)

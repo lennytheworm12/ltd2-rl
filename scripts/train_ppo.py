@@ -177,6 +177,35 @@ def main() -> None:
         default=None,
         help="Linearly anneal --gm-placement-kl down to --gm-placement-kl-end over N updates",
     )
+    p.add_argument(
+        "--gm-merc-prior",
+        default=None,
+        help="Optional GM mercenary prior (.npz) for decaying KL guidance on merc_head",
+    )
+    p.add_argument("--gm-merc-kl", type=float, default=0.0, help="Initial GM merc_head KL weight")
+    p.add_argument("--gm-merc-kl-end", type=float, default=0.0, help="Final GM merc_head KL weight")
+    p.add_argument(
+        "--gm-merc-kl-decay-updates",
+        type=int,
+        default=None,
+        help="Linearly anneal --gm-merc-kl down to --gm-merc-kl-end over N updates",
+    )
+    p.add_argument(
+        "--pre-income-ms",
+        type=int,
+        default=0,
+        help="Enable PreIncome checkpoint N ms before PayIncome (recommended: 100 for v3)",
+    )
+    p.add_argument(
+        "--pool-combat-mercs",
+        action="store_true",
+        help="Mask HireMerc during active mid-wave Combat ticks so wave mythium pools into PreIncome/BuildPreSpawn",
+    )
+    p.add_argument(
+        "--reset-merc-head",
+        action="store_true",
+        help="Re-initialize merc_head orthogonally at start of run (ideal for Exploiters escaping Snail/Brute bias)",
+    )
     args = p.parse_args()
 
     is_v2 = args.arch == "v2"
@@ -264,6 +293,13 @@ def main() -> None:
         gm_placement_kl=args.gm_placement_kl,
         gm_placement_kl_end=args.gm_placement_kl_end,
         gm_placement_kl_decay_updates=args.gm_placement_kl_decay_updates,
+        gm_merc_prior=args.gm_merc_prior,
+        gm_merc_kl=args.gm_merc_kl,
+        gm_merc_kl_end=args.gm_merc_kl_end,
+        gm_merc_kl_decay_updates=args.gm_merc_kl_decay_updates,
+        pre_income_ms=args.pre_income_ms,
+        pool_combat_mercs=args.pool_combat_mercs,
+        reset_merc_head=args.reset_merc_head,
     )
     _model, hist = train_ppo(cfg)
     print(json.dumps({"updates_recorded": len(hist), "last": hist[-1] if hist else None}, indent=2))

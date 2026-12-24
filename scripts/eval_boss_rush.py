@@ -36,6 +36,8 @@ def main() -> None:
     p.add_argument("--device", default="auto")
     p.add_argument("--stochastic", action="store_true", help="Sample actions stochastically instead of argmax")
     p.add_argument("--threads", type=int, default=8)
+    p.add_argument("--pre-income-ms", type=int, default=0)
+    p.add_argument("--pool-combat-mercs", action="store_true")
     p.add_argument("--out", default="", help="Optional JSON output path")
     args = p.parse_args()
 
@@ -65,6 +67,8 @@ def main() -> None:
             use_amp=(args.device != "cpu"),
             num_threads=args.threads,
             opponent_bonus_income=bonus,
+            pre_income_ms=args.pre_income_ms,
+            pool_combat_mercs=args.pool_combat_mercs,
         )
         dt = time.perf_counter() - t0
         res["tier"] = name
