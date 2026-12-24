@@ -105,47 +105,64 @@ ARENA_HTML = r"""<!DOCTYPE html>
   .tab { padding: 3px 8px; font-size: 11px; border-radius: 5px; }
   .tab.active { background: #294161; border-color: var(--blue); color: #fff; }
   .lane-axis { text-align: center; font-size: 10px; color: var(--muted); letter-spacing: 0.08em; margin: 2px 0; }
-  .lane-grid {
-    display: grid; gap: 2px; background: #0a0f18; padding: 4px;
-    border-radius: 8px; border: 1px solid var(--border); user-select: none;
+  .lane-board {
+    position: relative; width: 100%; aspect-ratio: 9 / 14;
+    background: #0b1220; border-radius: 8px; border: 1px solid var(--border);
+    overflow: hidden; user-select: none;
   }
-  .lane-grid.half-tile { gap: 1px; padding: 3px; }
-  .cell {
-    aspect-ratio: 1 / 1; min-height: 22px; border-radius: 4px;
-    background: #141e2e; border: 1px solid #1d2b40; position: relative;
+  .lane-board.build-mode { cursor: crosshair; }
+  .lane-floor {
+    position: absolute; inset: 0; display: grid;
+    grid-template-columns: repeat(9, 1fr); grid-template-rows: repeat(14, 1fr);
+    pointer-events: none;
+  }
+  .floor-tile {
+    border-right: 1px solid rgba(48, 68, 99, 0.45);
+    border-bottom: 1px solid rgba(48, 68, 99, 0.45);
+    background: rgba(20, 30, 46, 0.55);
+  }
+  .floor-tile.alt { background: rgba(15, 24, 38, 0.55); }
+  .lane-board.half-mode.build-mode .floor-tile {
+    background-image:
+      linear-gradient(to right, transparent calc(50% - 0.5px), rgba(72,209,240,0.12) 50%, transparent calc(50% + 0.5px)),
+      linear-gradient(to bottom, transparent calc(50% - 0.5px), rgba(72,209,240,0.12) 50%, transparent calc(50% + 0.5px));
+  }
+  .tower-box {
+    position: absolute; box-sizing: border-box; padding: 1px; z-index: 4;
+    cursor: pointer;
+  }
+  .tower-inner {
+    width: 100%; height: 100%; border-radius: 5px; position: relative;
     display: flex; flex-direction: column; align-items: center; justify-content: center;
-    font-size: 9px; line-height: 1.05; text-align: center; overflow: hidden;
+    font-size: 10px; font-weight: 700; line-height: 1.05; text-align: center;
+    border: 1.5px solid #4678a8; box-shadow: 0 1px 4px rgba(0,0,0,0.45);
+    overflow: hidden;
   }
-  .lane-grid.half-tile .cell {
-    min-height: 16px; border-radius: 3px; font-size: 7px; line-height: 1.0;
+  .tower-inner.melee { background: linear-gradient(180deg, #274463, #1b3047); border-color: #5a96cf; color: #e6f3ff; }
+  .tower-inner.ranged { background: linear-gradient(180deg, #432d68, #2d1e47); border-color: #9b72e0; color: #f2e8ff; }
+  .tower-inner.selected { outline: 2px solid var(--gold); outline-offset: -1px; box-shadow: 0 0 10px rgba(245,196,81,0.55); }
+  .tower-inner .sub-val { font-size: 8.5px; color: var(--gold); font-weight: 700; margin-top: 1px; }
+  .tower-inner .upg-dot {
+    position: absolute; top: 1px; right: 3px; color: var(--green); font-size: 10px; font-weight: 900;
   }
-  .lane-grid.half-tile .cell.half-off {
-    background: #101826; border-color: #182336;
+  .build-ghost {
+    position: absolute; box-sizing: border-box; padding: 1px; z-index: 6;
+    pointer-events: none; display: none;
   }
-  .lane-grid.half-tile .cell.build-legal {
-    background: rgba(61,220,132,0.13); border-color: rgba(61,220,132,0.38);
+  .build-ghost-inner {
+    width: 100%; height: 100%; border-radius: 5px;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    font-size: 9.5px; font-weight: 800; line-height: 1.05; text-align: center;
+    border: 2px dashed var(--green); background: rgba(61, 220, 132, 0.28); color: #eafff2;
+    box-shadow: 0 0 10px rgba(61, 220, 132, 0.35);
   }
-  .lane-grid.half-tile .cell.build-legal.half-off {
-    background: rgba(72,209,240,0.12); border-color: rgba(72,209,240,0.38);
+  .build-ghost-inner.half-off {
+    border-color: var(--myth); background: rgba(72, 209, 240, 0.26); color: #e6fbff;
+    box-shadow: 0 0 10px rgba(72, 209, 240, 0.35);
   }
-  .lane-grid.half-tile .cell.build-legal:hover {
-    background: rgba(61,220,132,0.42); border-color: var(--green);
-  }
-  .lane-grid.half-tile .cell.occupied { overflow: visible; z-index: 3; }
-  .lane-grid.half-tile .cell .sub-val { font-size: 6px; }
-  .cell.build-legal {
-    background: rgba(61,220,132,0.14); border-color: rgba(61,220,132,0.45); cursor: pointer;
-  }
-  .cell.build-legal:hover {
-    background: rgba(61,220,132,0.34); border-color: var(--green);
-  }
-  .cell.occupied { cursor: pointer; font-weight: 700; }
-  .cell.melee { background: #21374d; border-color: #4678a8; color: #e2f1ff; }
-  .cell.ranged { background: #33244d; border-color: #845ec2; color: #f0e6ff; }
-  .cell.selected { outline: 2px solid var(--gold); outline-offset: -1px; z-index: 2; }
-  .cell .sub-val { font-size: 8px; color: var(--gold); font-weight: 600; }
-  .cell .upg-dot {
-    position: absolute; top: 1px; right: 2px; color: var(--green); font-size: 9px; font-weight: 900;
+  .build-ghost-inner.illegal {
+    border-color: var(--red); background: rgba(242, 95, 92, 0.32); color: #ffe4e4;
+    box-shadow: 0 0 8px rgba(242, 95, 92, 0.35);
   }
 
   .econ-bar {
@@ -249,7 +266,7 @@ ARENA_HTML = r"""<!DOCTYPE html>
             <span id="self-hint" style="font-size:11px;color:var(--muted);">Select a roll to build or click a tower</span>
           </div>
           <div class="lane-axis">▲ WAVE SPAWN (FRONT) ▲</div>
-          <div id="self-grid" class="lane-grid"></div>
+          <div id="self-grid" class="lane-board"></div>
           <div class="lane-axis">▼ KING SIDE (BACK) ▼</div>
         </div>
 
@@ -263,7 +280,7 @@ ARENA_HTML = r"""<!DOCTYPE html>
             <span id="right-meta" style="font-size:11px;color:var(--muted);"></span>
           </div>
           <div class="lane-axis">▲ WAVE SPAWN (FRONT) ▲</div>
-          <div id="right-grid" class="lane-grid"></div>
+          <div id="right-grid" class="lane-board"></div>
           <div class="lane-axis">▼ KING SIDE (BACK) ▼</div>
         </div>
       </div>
@@ -386,55 +403,107 @@ async function doAction(atype, arg0 = 0, arg1 = 0) {
   await api("/api/action", { atype, arg0, arg1 });
 }
 
+function buildFloorHtml() {
+  let s = '<div class="lane-floor">';
+  for (let r = 0; r < 14; r++) {
+    for (let c = 0; c < 9; c++) {
+      s += `<div class="floor-tile ${(r + c) % 2 ? 'alt' : ''}"></div>`;
+    }
+  }
+  return s + '</div>';
+}
+
 function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
   const el = document.getElementById(containerId);
   const isHalf = cols === 17;
-  el.classList.toggle("half-tile", isHalf);
-  el.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
-  const byCell = new Map();
-  for (const t of towers) byCell.set(t.cell, t);
+  const step = isHalf ? 0.5 : 1.0;
+  const inBuildMode = Boolean(interactive && selectedFighterIdx !== null && legalCells && !S.done);
+  el.classList.toggle("half-mode", isHalf);
+  el.classList.toggle("build-mode", inBuildMode);
 
+  el.innerHTML = buildFloorHtml();
   const frag = document.createDocumentFragment();
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const idx = r * cols + c;
-      const div = document.createElement("div");
-      div.className = "cell";
-      if (isHalf && (r % 2 === 1 || c % 2 === 1)) div.classList.add("half-off");
-      const t = byCell.get(idx);
-      if (t) {
-        div.classList.add("occupied", t.is_melee ? "melee" : "ranged");
-        if (interactive && selectedTowerIdx === t.tower_slot_idx) div.classList.add("selected");
-        const upgMark = (interactive && t.legal_upgrades && t.legal_upgrades.length > 0)
-          ? '<span class="upg-dot">↑</span>' : '';
-        const disp = isHalf ? t.short.slice(0, 4) : t.short;
-        div.innerHTML = `${upgMark}<span>${disp}</span><span class="sub-val">${t.value}</span>`;
-        const gx = (0.5 + c * (isHalf ? 0.5 : 1.0)).toFixed(1);
-        const gz = (13.5 - r * (isHalf ? 0.5 : 1.0)).toFixed(1);
-        div.title = `${t.name} @ (${gx}, ${gz}) | val ${t.value}\nHP ${Math.round(t.hp)} | DPS ${t.dps.toFixed(1)} | ${t.attack_type}/${t.armor_type} | Range ${t.range}` +
-          (t.buffs && t.buffs.length ? `\nBuffs: ${t.buffs.join(", ")}` : "");
-        if (interactive) {
-          div.onclick = () => {
-            selectedFighterIdx = null;
-            selectedTowerIdx = (selectedTowerIdx === t.tower_slot_idx) ? null : t.tower_slot_idx;
-            render();
-          };
-        }
-      } else if (interactive && selectedFighterIdx !== null && legalCells && legalCells[idx]) {
-        div.classList.add("build-legal");
-        const gx = (0.5 + c * (isHalf ? 0.5 : 1.0)).toFixed(1);
-        const gz = (13.5 - r * (isHalf ? 0.5 : 1.0)).toFixed(1);
-        div.title = `Build at (${gx}, ${gz})${isHalf && (r%2===1||c%2===1) ? " [half-tile offset]" : ""}`;
-        div.onclick = () => {
-          const fi = selectedFighterIdx;
-          doAction(2, fi, idx);
-        };
-      }
-      frag.appendChild(div);
+
+  for (const t of towers) {
+    const box = document.createElement("div");
+    box.className = "tower-box";
+    box.style.left = `${(t.col * step / 9.0) * 100}%`;
+    box.style.top = `${(t.row * step / 14.0) * 100}%`;
+    box.style.width = `${(1.0 / 9.0) * 100}%`;
+    box.style.height = `${(1.0 / 14.0) * 100}%`;
+
+    const inner = document.createElement("div");
+    inner.className = "tower-inner " + (t.is_melee ? "melee" : "ranged");
+    if (interactive && selectedTowerIdx === t.tower_slot_idx) inner.classList.add("selected");
+    const upgMark = (interactive && t.legal_upgrades && t.legal_upgrades.length > 0)
+      ? '<span class="upg-dot">↑</span>' : '';
+    inner.innerHTML = `${upgMark}<span>${t.short}</span><span class="sub-val">${t.value}</span>`;
+    const gx = (0.5 + t.col * step).toFixed(1);
+    const gz = (13.5 - t.row * step).toFixed(1);
+    box.title = `${t.name} @ (${gx}, ${gz}) | val ${t.value}\nHP ${Math.round(t.hp)} | DPS ${t.dps.toFixed(1)} | ${t.attack_type}/${t.armor_type} | Range ${t.range}` +
+      (t.buffs && t.buffs.length ? `\nBuffs: ${t.buffs.join(", ")}` : "");
+    if (interactive) {
+      box.onclick = (ev) => {
+        ev.stopPropagation();
+        selectedFighterIdx = null;
+        selectedTowerIdx = (selectedTowerIdx === t.tower_slot_idx) ? null : t.tower_slot_idx;
+        render();
+      };
     }
+    box.appendChild(inner);
+    frag.appendChild(box);
   }
-  el.innerHTML = "";
+
+  let ghost = null;
+  let ghostInner = null;
+  if (inBuildMode) {
+    ghost = document.createElement("div");
+    ghost.className = "build-ghost";
+    ghost.style.width = `${(1.0 / 9.0) * 100}%`;
+    ghost.style.height = `${(1.0 / 14.0) * 100}%`;
+    ghostInner = document.createElement("div");
+    ghostInner.className = "build-ghost-inner";
+    ghost.appendChild(ghostInner);
+    frag.appendChild(ghost);
+  }
   el.appendChild(frag);
+
+  if (inBuildMode && ghost && ghostInner) {
+    const selRoll = S.self.rolls.find(r => r.fighter_idx === selectedFighterIdx);
+    const snapFromEvent = (ev) => {
+      const rect = el.getBoundingClientRect();
+      const fx = ((ev.clientX - rect.left) / rect.width) * 9.0;
+      const fy = ((ev.clientY - rect.top) / rect.height) * 14.0;
+      const c = Math.max(0, Math.min(cols - 1, Math.round((fx - 0.5) / step)));
+      const r = Math.max(0, Math.min(rows - 1, Math.round((fy - 0.5) / step)));
+      return { r, c, idx: r * cols + c };
+    };
+    el.onmousemove = (ev) => {
+      const { r, c, idx } = snapFromEvent(ev);
+      const ok = Boolean(legalCells[idx]);
+      const halfOff = isHalf && (r % 2 === 1 || c % 2 === 1);
+      ghost.style.display = "block";
+      ghost.style.left = `${(c * step / 9.0) * 100}%`;
+      ghost.style.top = `${(r * step / 14.0) * 100}%`;
+      ghostInner.className = "build-ghost-inner" + (!ok ? " illegal" : (halfOff ? " half-off" : ""));
+      const gx = (0.5 + c * step).toFixed(1);
+      const gz = (13.5 - r * step).toFixed(1);
+      ghostInner.innerHTML = `<span>${selRoll ? selRoll.short : "Build"}</span><span style="font-size:8px;">${gx},${gz}</span>`;
+    };
+    el.onmouseleave = () => { ghost.style.display = "none"; };
+    el.onclick = (ev) => {
+      const { idx } = snapFromEvent(ev);
+      if (legalCells[idx]) {
+        doAction(2, selectedFighterIdx, idx);
+      } else {
+        showToast("Blocked — overlaps an existing 1×1 fighter");
+      }
+    };
+  } else {
+    el.onmousemove = null;
+    el.onmouseleave = null;
+    el.onclick = null;
+  }
 }
 
 function render() {
@@ -546,6 +615,8 @@ function render() {
     }
     if (selTower.can_sell) {
       html += `<button class="btn-warn" onclick="doAction(4, ${selTower.tower_slot_idx}, 0)">Sell</button>`;
+    } else {
+      html += `<button class="btn-warn" disabled title="Anti-loop rule: newly built units can be sold starting next wave (max 1 sell/wave)">Sell (next wave)</button>`;
     }
     html += `<button onclick="selectedTowerIdx=null;render();">Close</button></div></div>`;
     tbar.innerHTML = html;
