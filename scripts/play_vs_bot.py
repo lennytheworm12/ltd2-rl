@@ -164,6 +164,10 @@ ARENA_HTML = r"""<!DOCTYPE html>
     border-color: var(--red); background: rgba(242, 95, 92, 0.32); color: #ffe4e4;
     box-shadow: 0 0 8px rgba(242, 95, 92, 0.35);
   }
+  .range-svg {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 5;
+  }
 
   .econ-bar {
     display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
@@ -205,6 +209,26 @@ ARENA_HTML = r"""<!DOCTYPE html>
   table.hist { width: 100%; border-collapse: collapse; font-size: 11px; }
   table.hist th, table.hist td { padding: 3px 4px; border-bottom: 1px solid var(--border); text-align: right; }
   table.hist th:first-child, table.hist td:first-child { text-align: left; }
+  .combat-banner {
+    background: linear-gradient(90deg, rgba(242,95,92,0.18), rgba(78,168,222,0.12));
+    border: 1px solid rgba(242,95,92,0.55); border-radius: 10px; padding: 10px 12px;
+    margin-bottom: 10px; display: none;
+  }
+  .combat-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-top: 8px; }
+  @media (max-width: 820px) { .combat-grid { grid-template-columns: repeat(2, 1fr); } }
+  .lc-card { background: rgba(11,16,25,0.75); border: 1px solid var(--border); border-radius: 7px; padding: 6px 8px; }
+  .lc-hdr { display: flex; justify-content: space-between; font-size: 11px; font-weight: 700; margin-bottom: 4px; }
+  .lc-bar-row { display: flex; align-items: center; gap: 5px; font-size: 10px; color: var(--muted); margin-top: 3px; }
+  .lc-bar-row .bar-track { flex: 1; height: 7px; }
+  .wave-banner {
+    background: rgba(25,36,54,0.85); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 11px; margin-bottom: 10px; display: flex; justify-content: space-between;
+    align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px;
+  }
+  .spinner-pill {
+    display: none; padding: 3px 9px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    background: rgba(245,196,81,0.2); color: var(--gold); border: 1px solid rgba(245,196,81,0.5);
+  }
   .toast {
     position: fixed; bottom: 14px; right: 16px; background: #5a1a1f; color: #ffd9dc;
     border: 1px solid var(--red); border-radius: 8px; padding: 8px 12px; display: none; z-index: 99;
@@ -217,6 +241,7 @@ ARENA_HTML = r"""<!DOCTYPE html>
     <strong style="font-size:15px;">LTD2 RL Arena</strong>
     <span id="wave-pill" class="badge phase-build">Wave 1 / 21</span>
     <span id="phase-pill" class="badge phase-build">Build</span>
+    <span id="busy-pill" class="spinner-pill">Simulating...</span>
     <span id="ckpt-lbl" style="font-size:11px;color:var(--muted);"></span>
   </div>
   <div class="king-bars">
@@ -257,12 +282,17 @@ ARENA_HTML = r"""<!DOCTYPE html>
   <div>
     <div id="gameover-banner" class="banner" style="display:none;"></div>
     <div id="draft-banner" class="banner" style="display:none;"></div>
+    <div id="combat-banner" class="combat-banner"></div>
+    <div id="wave-banner" class="wave-banner"></div>
 
     <div class="card">
       <div class="boards-row">
         <div>
           <div class="board-hdr">
             <span class="board-title">Your Lane (Slot 1 — West)</span>
+            <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;">
+              <input id="chk-ranges" type="checkbox" checked /> Show Ranges
+            </label>
             <span id="self-hint" style="font-size:11px;color:var(--muted);">Select a roll to build or click a tower</span>
           </div>
           <div class="lane-axis">▲ WAVE SPAWN (FRONT) ▲</div>
@@ -301,7 +331,10 @@ ARENA_HTML = r"""<!DOCTYPE html>
           <button id="btn-reroll">Reroll</button>
           <button id="btn-redraw" style="display:none;">Redraw</button>
           <button id="btn-moneylend" style="display:none;">Moneylender</button>
-          <button id="btn-skip" class="btn-skip" style="display:none;" title="Shortcut: F">Skip Combat (F)</button>
+          <button id="btn-skip" class="btn-skip" style="display:none;" title="Shortcut: F">Finish Wave (F)</button>
+          <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px;" title="When checked, pressing Ready simulates combat all the way to the next wave's Build phase">
+            <input id="chk-autoskip" type="checkbox" /> Auto-Skip Combat
+          </label>
           <button id="btn-ready" class="btn-ready" title="Shortcut: Space">READY / PASS (Space)</button>
         </div>
       </div>
@@ -364,6 +397,30 @@ let selectedTowerIdx = null;
 let rightTab = "ally";
 let busy = false;
 
+const WAVE_INFO = {
+  1: "Crab — Pierce / Fortified",
+  2: "Wale — Impact / Swift",
+  3: "Hoppers — Magic / Natural",
+  4: "Flying Chicken — Pierce / Swift",
+  5: "Scorpions — Impact / Natural",
+  6: "Rocko — Impact / Fortified",
+  7: "Sludges — Magic / Arcane",
+  8: "Kobras — Magic / Swift",
+  9: "Carapace — Pierce / Natural",
+  10: "Granddaddy (Boss) — Impact / Arcane",
+  11: "Quill Shooter — Pierce / Natural",
+  12: "Mantis — Pierce / Swift",
+  13: "Drill Golem — Impact / Fortified",
+  14: "Killer Slug — Magic / Arcane",
+  15: "Quadrapus — Magic / Natural",
+  16: "Cardinal — Pierce / Swift",
+  17: "Metal Dragon — Impact / Arcane",
+  18: "Wale Chief — Magic / Fortified",
+  19: "Dire Toad — Pierce / Natural",
+  20: "Maccabeus (Boss) — Magic / Arcane",
+  21: "Legion Lord — Pure / Boss"
+};
+
 function showToast(msg) {
   const el = document.getElementById("toast");
   el.textContent = msg;
@@ -374,6 +431,7 @@ function showToast(msg) {
 
 async function api(path, body = null) {
   busy = true;
+  document.getElementById("busy-pill").style.display = "inline-block";
   try {
     const showAdv = document.getElementById("chk-advisor").checked;
     const sep = path.includes("?") ? "&" : "?";
@@ -395,12 +453,14 @@ async function api(path, body = null) {
     showToast(String(e));
   } finally {
     busy = false;
+    document.getElementById("busy-pill").style.display = "none";
   }
 }
 
 async function doAction(atype, arg0 = 0, arg1 = 0) {
   if (busy || !S || S.done) return;
-  await api("/api/action", { atype, arg0, arg1 });
+  const skipCombat = (atype === 0) && document.getElementById("chk-autoskip").checked;
+  await api("/api/action", { atype, arg0, arg1, skip_combat: skipCombat });
 }
 
 function buildFloorHtml() {
@@ -413,16 +473,67 @@ function buildFloorHtml() {
   return s + '</div>';
 }
 
+const AURA_UNITS = new Set([
+  "butcher_unit_id", "head_chef_unit_id", "aps_unit_id", "mps_unit_id",
+  "starcaller_unit_id", "ocean_templar_unit_id", "whitemane_unit_id",
+  "lioness_unit_id", "leviathan_unit_id", "disciple_unit_id", "alpha_male_unit_id"
+]);
+
+function svgCircle(cx, cy, r, stroke, fill, dash = "") {
+  const d = dash ? ` stroke-dasharray="${dash}"` : "";
+  return `<circle cx="${cx}" cy="${cy}" r="${r}" stroke="${stroke}" stroke-width="0.06" fill="${fill}"${d} />`;
+}
+
 function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
   const el = document.getElementById(containerId);
   const isHalf = cols === 17;
   const step = isHalf ? 0.5 : 1.0;
   const inBuildMode = Boolean(interactive && selectedFighterIdx !== null && legalCells && !S.done);
+  const showPlacedRanges = interactive && document.getElementById("chk-ranges").checked;
   el.classList.toggle("half-mode", isHalf);
   el.classList.toggle("build-mode", inBuildMode);
 
   el.innerHTML = buildFloorHtml();
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "range-svg");
+  svg.setAttribute("viewBox", "0 0 9 14");
+
+  let staticSvgHtml = "";
+  const drawStaticRanges = (hoverTower = null) => {
+    let out = "";
+    if (showPlacedRanges) {
+      for (const t of towers) {
+        const cx = 0.5 + t.col * step;
+        const cy = 0.5 + t.row * step;
+        const rTiles = (t.range || 100) / 100.0;
+        const isSel = (selectedTowerIdx === t.tower_slot_idx) || (hoverTower && hoverTower.tower_slot_idx === t.tower_slot_idx);
+        if (!t.is_melee || isSel) {
+          const stroke = isSel ? "rgba(245,196,81,0.92)" : "rgba(179,136,255,0.42)";
+          const fill = isSel ? "rgba(245,196,81,0.08)" : "rgba(179,136,255,0.03)";
+          out += svgCircle(cx, cy, rTiles, stroke, fill, isSel ? "" : "0.22 0.16");
+        }
+        if (AURA_UNITS.has(t.unit_type)) {
+          out += svgCircle(cx, cy, 1.15, "rgba(245,196,81,0.8)", "rgba(245,196,81,0.07)", "0.14 0.10");
+        }
+      }
+    } else if (hoverTower || selectedTowerIdx !== null) {
+      const t = hoverTower || towers.find(x => x.tower_slot_idx === selectedTowerIdx);
+      if (t) {
+        const cx = 0.5 + t.col * step;
+        const cy = 0.5 + t.row * step;
+        out += svgCircle(cx, cy, (t.range || 100) / 100.0, "rgba(245,196,81,0.9)", "rgba(245,196,81,0.08)");
+        if (AURA_UNITS.has(t.unit_type)) {
+          out += svgCircle(cx, cy, 1.15, "rgba(245,196,81,0.85)", "rgba(245,196,81,0.08)", "0.14 0.10");
+        }
+      }
+    }
+    return out;
+  };
+  staticSvgHtml = drawStaticRanges();
+  svg.innerHTML = staticSvgHtml;
+
   const frag = document.createDocumentFragment();
+  frag.appendChild(svg);
 
   for (const t of towers) {
     const box = document.createElement("div");
@@ -440,9 +551,16 @@ function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
     inner.innerHTML = `${upgMark}<span>${t.short}</span><span class="sub-val">${t.value}</span>`;
     const gx = (0.5 + t.col * step).toFixed(1);
     const gz = (13.5 - t.row * step).toFixed(1);
-    box.title = `${t.name} @ (${gx}, ${gz}) | val ${t.value}\nHP ${Math.round(t.hp)} | DPS ${t.dps.toFixed(1)} | ${t.attack_type}/${t.armor_type} | Range ${t.range}` +
+    const rngTiles = ((t.range || 100) / 100.0).toFixed(2);
+    box.title = `${t.name} @ (${gx}, ${gz}) | val ${t.value}\nHP ${Math.round(t.hp)} | DPS ${t.dps.toFixed(1)} | ${t.attack_type}/${t.armor_type} | Range ${rngTiles} tiles` +
       (t.buffs && t.buffs.length ? `\nBuffs: ${t.buffs.join(", ")}` : "");
     if (interactive) {
+      box.onmouseenter = () => {
+        if (!inBuildMode) svg.innerHTML = drawStaticRanges(t);
+      };
+      box.onmouseleave = () => {
+        if (!inBuildMode) svg.innerHTML = staticSvgHtml;
+      };
       box.onclick = (ev) => {
         ev.stopPropagation();
         selectedFighterIdx = null;
@@ -470,6 +588,8 @@ function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
 
   if (inBuildMode && ghost && ghostInner) {
     const selRoll = S.self.rolls.find(r => r.fighter_idx === selectedFighterIdx);
+    const selRangeTiles = selRoll ? ((selRoll.range || 100) / 100.0) : 1.0;
+    const selIsAura = selRoll ? AURA_UNITS.has(selRoll.id) : false;
     const snapFromEvent = (ev) => {
       const rect = el.getBoundingClientRect();
       const fx = ((ev.clientX - rect.left) / rect.width) * 9.0;
@@ -489,8 +609,21 @@ function renderGrid(containerId, rows, cols, towers, legalCells, interactive) {
       const gx = (0.5 + c * step).toFixed(1);
       const gz = (13.5 - r * step).toFixed(1);
       ghostInner.innerHTML = `<span>${selRoll ? selRoll.short : "Build"}</span><span style="font-size:8px;">${gx},${gz}</span>`;
+
+      const cx = 0.5 + c * step;
+      const cy = 0.5 + r * step;
+      const stroke = !ok ? "rgba(242,95,92,0.85)" : (halfOff ? "rgba(72,209,240,0.9)" : "rgba(61,220,132,0.9)");
+      const fill = !ok ? "rgba(242,95,92,0.08)" : "rgba(61,220,132,0.08)";
+      let extraSvg = svgCircle(cx, cy, selRangeTiles, stroke, fill, "0.22 0.14");
+      if (selIsAura) {
+        extraSvg += svgCircle(cx, cy, 1.15, "rgba(245,196,81,0.95)", "rgba(245,196,81,0.12)", "0.14 0.10");
+      }
+      svg.innerHTML = staticSvgHtml + extraSvg;
     };
-    el.onmouseleave = () => { ghost.style.display = "none"; };
+    el.onmouseleave = () => {
+      ghost.style.display = "none";
+      svg.innerHTML = staticSvgHtml;
+    };
     el.onclick = (ev) => {
       const { idx } = snapFromEvent(ev);
       if (legalCells[idx]) {
@@ -555,6 +688,56 @@ function render() {
       `</div>`;
   } else {
     drEl.style.display = "none";
+  }
+
+  // Live Combat 4-Lane HUD Banner & Wave Info Banner
+  const cbEl = document.getElementById("combat-banner");
+  const wbEl = document.getElementById("wave-banner");
+  const wDesc = WAVE_INFO[S.wave] || `Wave ${S.wave}`;
+  if (!S.done && S.phase === "Combat") {
+    const lc = S.live_combat || {};
+    const lanes = [
+      { id: "1", title: "Your Lane (S1)" },
+      { id: "2", title: "Ally Lane (S2)" },
+      { id: "5", title: "Enemy 5 (S5)" },
+      { id: "6", title: "Enemy 6 (S6)" },
+    ];
+    const cards = lanes.map(ln => {
+      const v = lc[ln.id] || lc[Number(ln.id)];
+      if (!v) {
+        return `<div class="lc-card"><div class="lc-hdr"><span>${ln.title}</span><span style="color:var(--green);">Cleared / Done</span></div></div>`;
+      }
+      const fHp = Math.round(100 * v.fighter_hp_frac);
+      const cHp = Math.round(100 * v.creep_hp_frac);
+      const fAl = Math.round(100 * v.fighter_alive_frac);
+      const cAl = Math.round(100 * v.creep_alive_frac);
+      return `<div class="lc-card">
+        <div class="lc-hdr"><span>${ln.title}</span><span style="color:var(--muted);">${fAl}% vs ${cAl}% alive</span></div>
+        <div class="lc-bar-row"><span style="width:42px;color:var(--blue);">Def ${fHp}%</span><div class="bar-track"><div class="bar-fill-w" style="width:${fHp}%"></div></div></div>
+        <div class="lc-bar-row"><span style="width:42px;color:var(--red);">Wav ${cHp}%</span><div class="bar-track"><div class="bar-fill-e" style="width:${cHp}%"></div></div></div>
+      </div>`;
+    }).join("");
+    cbEl.style.display = "block";
+    cbEl.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;">
+      <div><strong style="color:var(--red);">MID-WAVE COMBAT PAUSED (5s Checkpoint) — Wave ${S.wave}: ${wDesc}</strong>
+      <div style="font-size:11px;color:var(--muted);margin-top:2px;">Spend gold/mythium on Workers, Mercs, or King now — or press <strong>Space</strong> (next 5s) / <strong>F</strong> (finish wave).</div></div>
+      <div style="display:flex;gap:6px;">
+        <button class="btn-ready" onclick="doAction(0,0,0)">Next 5s (Space)</button>
+        <button class="btn-skip" onclick="api('/api/skip_combat',{})">Finish Wave (F)</button>
+      </div>
+    </div><div class="combat-grid">${cards}</div>`;
+    wbEl.style.display = "none";
+  } else {
+    cbEl.style.display = "none";
+    wbEl.style.display = "flex";
+    const lastW = (S.wave_snapshots && S.wave_snapshots.length) ? S.wave_snapshots[S.wave_snapshots.length - 1] : null;
+    const preNote = isPre
+      ? `<span style="color:var(--gold);font-weight:700;">PRE-SPAWN (1s left): Spend newly gathered mythium/gold, then press Space to start Wave ${S.wave} combat!</span>`
+      : `<span><strong>Wave ${S.wave}:</strong> ${wDesc} <span style="color:var(--muted);">(Rec value: ${S.wave_rec_value})</span></span>`;
+    const lastNote = lastW
+      ? `<span style="color:var(--muted);">Last W${lastW.wave}: You <strong style="color:${lastW.self_leak>0?'var(--red)':'var(--green)'}">${lastW.self_leak}% leak</strong> | Ally ${lastW.ally_leak}% | Opp ${lastW.enemy5_leak}%/${lastW.enemy6_leak}% | Sent→You: <strong style="color:var(--myth)">${lastW.sent_to_self}</strong></span>`
+      : `<span style="color:var(--muted);">Pick a Mastermind, place fighters on full or half tiles, then press Space.</span>`;
+    wbEl.innerHTML = `${preNote}${lastNote}`;
   }
 
   // Validate selections
@@ -721,6 +904,7 @@ document.getElementById("btn-moneylend").onclick = () => doAction(13, 0, 0);
 document.getElementById("btn-ready").onclick = () => doAction(0, 0, 0);
 document.getElementById("btn-skip").onclick = () => api("/api/skip_combat", {});
 document.getElementById("chk-advisor").onchange = () => api("/api/state");
+document.getElementById("chk-ranges").onchange = () => render();
 document.getElementById("btn-new").onclick = () => {
   selectedFighterIdx = null; selectedTowerIdx = null;
   api("/api/new_game", {
