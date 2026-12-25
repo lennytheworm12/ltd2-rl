@@ -137,6 +137,70 @@ def bench_prefetcher(ckpt: str, device: str, n_samples: int, mb_size: int, epoch
     return out
 
 
+def audit_retention(ckpt: str, map_dir: str, device: str, num_envs: int, rollout_steps: int, updates: int) -> dict:
+    import tempfile
+
+    out = {}
+    for mode_name, carry in (("drop_truncated", False), ("carry_truncated", True)):
+        with tempfile.TemporaryDirectory() as td:
+            _, hist = train_ppo(
+                PPOConfig(
+                    map_dir=map_dir,
+                    mode="2v2",
+                    num_envs=num_envs,
+                    rollout_steps=rollout_steps,
+                    total_updates=updates,
+                    minibatch_size=512,
+                    ppo_epochs=1,
+                    gamma=1.0,
+                    gae_lambda=0.99,
+                    wave_based_gae=True,
+                    drop_truncated=True,
+                    carry_truncated=carry,
+                    max_carry_updates=2,
+                    init_ckpt=ckpt,
+                    lr=0.0,
+                    self_play_prob=1.0,
+                    league_prob=0.0,
+                    heuristic_prob=0.0,
+                    eval_every=0,
+                    snapshot_every=0,
+                    save_latest_every=0,
+                    log_every=0,
+                    device=device,
+                    use_amp=(device == "cuda"),
+                    num_threads=8,
+                    run_dir=td,
+                )
+            )
+            tot_col = sum(r["collected_samples"] for r in hist)
+            tot_used = sum(r["samples"] for r in hist)
+            tot_drop = sum(r["dropped_samples"] for r in hist)
+            tot_ep = sum(r["episodes"] for r in hist)
+            tot_comp = sum(r["complete_episodes"] for r in hist)
+            bands = ("w1_5", "w6_10", "w11_15", "w16p")
+            band_ret = {}
+            for b in bands:
+                bc = sum(r["wave_band_collected"][b] for r in hist)
+                bu = sum(r["wave_band_used"][b] for r in hist)
+                band_ret[b] = {
+                    "collected": bc,
+                    "used": bu,
+                    "retention_rate": round(bu / max(1, bc), 4),
+                }
+            out[mode_name] = {
+                "collected_samples": tot_col,
+                "used_samples": tot_used,
+                "dropped_samples": tot_drop,
+                "overall_retention": round(tot_used / max(1, tot_col), 4),
+                "episodes": tot_ep,
+                "complete_episodes": tot_comp,
+                "complete_ep_frac": round(tot_comp / max(1, tot_ep), 4),
+                "by_wave_band": band_ret,
+            }
+    return out
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--map", required=True)
@@ -144,11 +208,25 @@ def main() -> None:
     p.add_argument("--device", default="cuda")
     p.add_argument("--num-envs", type=int, default=64)
     p.add_argument("--steps", type=int, default=160)
+    p.add_argument("--audit-retention", action="store_true")
+    p.add_argument("--ret-envs", type=int, default=32)
+    p.add_argument("--ret-steps", type=int, default=768)
+    p.add_argument("--ret-updates", type=int, default=3)
     args = p.parse_args()
 
-    enc = bench_encoder_cache(args.ckpt, args.map, args.device, args.num_envs, args.steps)
-    pf = bench_prefetcher(args.ckpt, args.device, n_samples=16384, mb_size=512, epochs=2)
-    print(json.dumps({"encoder_cache": enc, "minibatch_prefetch": pf}, indent=2))
+    out = {}
+    if args.audit_retention:
+        out["retention_audit"] = audit_retention(
+            args.ckpt, args.map, args.device, args.ret_envs, args.ret_steps, args.ret_updates
+        )
+    else:
+        out["encoder_cache"] = bench_encoder_cache(
+            args.ckpt, args.map, args.device, args.num_envs, args.steps
+        )
+        out["minibatch_prefetch"] = bench_prefetcher(
+            args.ckpt, args.device, n_samples=16384, mb_size=512, epochs=2
+        )
+    print(json.dumps(out, indent=2))
 
 
 if __name__ == "__main__":
