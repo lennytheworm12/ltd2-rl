@@ -1111,9 +1111,13 @@ class Ltd2ActorCritic(nn.Module):
         unit_id_grid: torch.Tensor | None = None,
         extras: dict[str, torch.Tensor] | None = None,
         sub_ent_weight: float = 0.1,
+        precomputed_encoded: tuple[torch.Tensor, torch.Tensor | None] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Samples a guaranteed-legal factored action `(atype, arg0, arg1, log_prob, entropy, value)`."""
-        h, cell_feats = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid, extras=extras)
+        if precomputed_encoded is not None:
+            h, cell_feats = precomputed_encoded
+        else:
+            h, cell_feats = self.encode_with_spatial(obs, unit_id_grid=unit_id_grid, extras=extras)
         tower_cells = extras.get("tower_cells") if extras is not None else None
         value = self.value_logits_to_scalar(self.value_head(h))
         bsz = obs.shape[0]
