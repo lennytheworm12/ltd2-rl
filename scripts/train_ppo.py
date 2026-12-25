@@ -28,6 +28,13 @@ def main() -> None:
     p.add_argument("--vf-coef", type=float, default=0.5, help="Critic loss weight (use 0.15-0.25 for 51-bin HL-Gauss)")
     p.add_argument("--gamma", type=float, default=0.995, help="GAE discount factor (use 0.997-0.998 for long-horizon worker ROI)")
     p.add_argument("--gae-lambda", type=float, default=0.95, help="GAE lambda parameter")
+    p.add_argument(
+        "--wave-gae",
+        dest="wave_based_gae",
+        action="store_true",
+        default=False,
+        help="Apply GAE lambda/gamma decay only across wave transitions rather than per action click",
+    )
     p.add_argument("--aux-leak-head", action="store_true", default=False)
     p.add_argument("--aux-leak-coef", type=float, default=0.0)
     p.add_argument("--no-entity-transformer", dest="use_entity_transformer", action="store_false", default=None)
@@ -105,6 +112,31 @@ def main() -> None:
         action="store_true",
         default=False,
         help="Train only on completed episodes with exact terminal outcomes (drops truncated rollout tails)",
+    )
+    p.add_argument(
+        "--carry-truncated",
+        action="store_true",
+        default=False,
+        help="Carry incomplete episode traces across updates instead of dropping them (eliminates long-game survivorship bias)",
+    )
+    p.add_argument(
+        "--max-carry-updates",
+        type=int,
+        default=2,
+        help="Max updates an incomplete episode trace may be carried before eviction (default 2)",
+    )
+    p.add_argument(
+        "--no-pin-memory",
+        dest="pin_memory",
+        action="store_false",
+        default=True,
+        help="Disable double-buffered pinned-memory CUDA minibatch prefetching",
+    )
+    p.add_argument(
+        "--league-diversity-weight",
+        type=float,
+        default=0.0,
+        help="Behavioral uniqueness protection weight during league snapshot pruning (e.g. 0.35)",
     )
     p.add_argument("--temp-start", type=float, default=1.0)
     p.add_argument("--temp-end", type=float, default=1.0)
@@ -233,6 +265,7 @@ def main() -> None:
         critic_warmup_lr=args.critic_warmup_lr,
         gamma=args.gamma,
         gae_lambda=args.gae_lambda,
+        wave_based_gae=args.wave_based_gae,
         max_waves=args.max_waves,
         hidden_dim=hidden_dim,
         num_blocks=num_blocks,
@@ -264,6 +297,10 @@ def main() -> None:
         bc_kl_decay_updates=args.bc_kl_decay_updates,
         bc_kl_sub_weight=args.bc_kl_sub_weight,
         drop_truncated=args.drop_truncated,
+        carry_truncated=args.carry_truncated,
+        max_carry_updates=args.max_carry_updates,
+        pin_memory=args.pin_memory,
+        league_diversity_weight=args.league_diversity_weight,
         temp_start=args.temp_start,
         temp_end=args.temp_end,
         peer_only_value_loss=args.peer_only_value_loss,

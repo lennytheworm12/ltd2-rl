@@ -29,10 +29,38 @@ class OpponentEntry:
     learner_losses: int = 0
     learner_draws: int = 0
     ema_win_rate: float = 0.5
+    fingerprint: dict[str, float] | None = None
 
     def learner_win_rate(self) -> float:
         """Smoothed win rate against this opponent from the learner's perspective."""
         return (self.learner_wins + 0.5 * self.learner_draws + 1.0) / (self.games + 2.0)
+
+
+def _fingerprint_uniqueness_scores(entries: list[OpponentEntry]) -> dict[str, float]:
+    """Returns `[0, 1]` behavioral uniqueness (nearest-neighbor L2 distance) per entry."""
+    valid = [e for e in entries if e.fingerprint]
+    if len(valid) < 2:
+        return {e.name: 0.0 for e in entries}
+    shared_keys = sorted(set.intersection(*(set(e.fingerprint.keys()) for e in valid if e.fingerprint)))
+    if not shared_keys:
+        return {e.name: 0.0 for e in entries}
+    mat = np.array(
+        [[float(e.fingerprint[k]) for k in shared_keys] for e in valid if e.fingerprint],
+        dtype=np.float64,
+    )
+    std = mat.std(axis=0)
+    std = np.where(std > 1e-8, std, 1.0)
+    z = (mat - mat.mean(axis=0)) / std
+    # Pairwise Euclidean distance matrix
+    diff = z[:, None, :] - z[None, :, :]
+    dists = np.sqrt(np.sum(diff * diff, axis=-1))
+    np.fill_diagonal(dists, np.inf)
+    nn_dist = dists.min(axis=1)
+    max_d = float(nn_dist.max()) if float(nn_dist.max()) > 1e-9 else 1.0
+    scores = {e.name: 0.0 for e in entries}
+    for i, e in enumerate(valid):
+        scores[e.name] = float(nn_dist[i] / max_d)
+    return scores
 
 
 class OpponentPool:
@@ -50,6 +78,7 @@ class OpponentPool:
         }
         self._snapshot_order: list[str] = []
         self._model_cache: OrderedDict[str, Ltd2ActorCritic] = OrderedDict()
+        self.cross_play: dict[str, dict[str, dict[str, float]]] = {}
 
     def snapshots(self) -> list[OpponentEntry]:
         return [self.entries[k] for k in self._snapshot_order if k in self.entries]
@@ -60,12 +89,16 @@ class OpponentPool:
         ckpt_path: str | Path,
         protected: set[str] | None = None,
         elo: float | None = None,
+        fingerprint: dict[str, float] | None = None,
+        diversity_weight: float = 0.0,
     ) -> None:
         path_str = str(ckpt_path)
         snap_elo = self.learner_elo if elo is None else float(elo)
         if name in self.entries:
             self.entries[name].ckpt_path = path_str
             self.entries[name].elo = snap_elo
+            if fingerprint is not None:
+                self.entries[name].fingerprint = dict(fingerprint)
             self._model_cache.pop(name, None)
             return
 
@@ -77,11 +110,24 @@ class OpponentPool:
             )
             if not candidates:
                 candidates = list(self._snapshot_order)
-            # Prune the easiest (highest learner win rate) oldest non-protected snapshot.
-            victim = max(
-                candidates,
-                key=lambda k: (self.entries[k].learner_win_rate(), -self._snapshot_order.index(k)),
-            )
+            dw = float(max(0.0, diversity_weight))
+            if dw > 0.0:
+                all_snaps = [self.entries[k] for k in self._snapshot_order if k in self.entries]
+                uniq = _fingerprint_uniqueness_scores(all_snaps)
+                # Prune the easiest AND least behaviorally unique non-protected snapshot.
+                victim = max(
+                    candidates,
+                    key=lambda k: (
+                        self.entries[k].learner_win_rate() - dw * uniq.get(k, 0.0),
+                        -self._snapshot_order.index(k),
+                    ),
+                )
+            else:
+                # Prune the easiest (highest learner win rate) oldest non-protected snapshot.
+                victim = max(
+                    candidates,
+                    key=lambda k: (self.entries[k].learner_win_rate(), -self._snapshot_order.index(k)),
+                )
             self._snapshot_order.remove(victim)
             self.entries.pop(victim, None)
             self._model_cache.pop(victim, None)
@@ -90,8 +136,18 @@ class OpponentPool:
             name=name,
             ckpt_path=path_str,
             elo=snap_elo,
+            fingerprint=dict(fingerprint) if fingerprint is not None else None,
         )
         self._snapshot_order.append(name)
+
+    def record_cross_play(
+        self, row_opp: str, col_opp: str, win_rate: float, games: int
+    ) -> None:
+        """Records cross-play payoff `P(row_opp beats col_opp)` for PSRO / regression audits."""
+        self.cross_play.setdefault(row_opp, {})[col_opp] = {
+            "win_rate": float(np.clip(win_rate, 0.0, 1.0)),
+            "games": float(max(0, int(games))),
+        }
 
     def sample_league_opponent(self, rng: np.random.Generator) -> OpponentEntry | None:
         """Samples a frozen snapshot using PFSP weighting `(1 - ema_wr)^2 + 0.15`."""
@@ -223,12 +279,15 @@ class OpponentPool:
             entry.elo -= 0.25 * delta
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "learner_elo": self.learner_elo,
             "max_snapshots": self.max_snapshots,
             "snapshot_order": list(self._snapshot_order),
             "entries": {k: asdict(v) for k, v in self.entries.items()},
         }
+        if self.cross_play:
+            out["cross_play"] = self.cross_play
+        return out
 
     def save(self, path: str | Path) -> None:
         p = Path(path)
@@ -251,7 +310,10 @@ class OpponentPool:
                 w = int(raw_copy.get("learner_wins", 0))
                 d = int(raw_copy.get("learner_draws", 0))
                 raw_copy["ema_win_rate"] = (w + 0.5 * d + 1.0) / (g + 2.0)
+            if "fingerprint" not in raw_copy:
+                raw_copy["fingerprint"] = None
             entries[k] = OpponentEntry(**raw_copy)
+        pool.cross_play = dict(data.get("cross_play", {}))
         if HEURISTIC_OPPONENT not in entries:
             entries[HEURISTIC_OPPONENT] = OpponentEntry(
                 name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0

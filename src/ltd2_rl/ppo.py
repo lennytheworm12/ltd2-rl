@@ -29,6 +29,13 @@ from ltd2_rl.model import (
     slice_v2_extras,
     v2_extras_np_to_torch,
 )
+from ltd2_rl.rollout_utils import (
+    MinibatchPrefetcher,
+    compact_carried_traces,
+    compute_rollout_fingerprint,
+    empty_wave_band_counts,
+    wave_band_name,
+)
 
 
 _ENEMY_TARGET_2V2 = {1: 5, 2: 6, 5: 2, 6: 1}
@@ -46,6 +53,7 @@ class PPOConfig:
     ppo_epochs: int = 4
     gamma: float = 0.995
     gae_lambda: float = 0.95
+    wave_based_gae: bool = False
     clip_eps: float = 0.2
     ent_coef: float = 0.01
     ent_coef_end: float | None = None
@@ -59,6 +67,10 @@ class PPOConfig:
     bc_kl_decay_updates: int | None = None
     bc_kl_sub_weight: float = 1.0
     drop_truncated: bool = False
+    carry_truncated: bool = False
+    max_carry_updates: int = 2
+    pin_memory: bool = True
+    league_diversity_weight: float = 0.0
     temp_start: float = 1.0
     temp_end: float = 1.0
     peer_only_value_loss: bool = True
@@ -149,18 +161,32 @@ def _compute_gae_segment(
     gamma: float,
     gae_lambda: float,
     wave_step_weighting: bool = True,
+    wave_based_gae: bool = False,
 ) -> None:
     gae = 0.0
     ret_mc = 0.0
     next_val = 0.0 if last_done else last_value
     use_mc_return = last_done and gamma >= 0.9999
-    for t in reversed(range(len(steps))):
+    n_steps = len(steps)
+    for t in reversed(range(n_steps)):
         r = steps[t]["reward"]
         v = steps[t]["value"]
-        nonterminal = 0.0 if (t == len(steps) - 1 and last_done) else 1.0
-        delta = r + gamma * next_val * nonterminal - v
-        gae = delta + gamma * gae_lambda * nonterminal * gae
-        ret_mc = r + gamma * ret_mc * nonterminal
+        is_last = t == n_steps - 1
+        nonterminal = 0.0 if (is_last and last_done) else 1.0
+        if wave_based_gae:
+            wave_changed = (
+                True
+                if is_last
+                else (int(steps[t].get("wave", 0)) != int(steps[t + 1].get("wave", 0)))
+            )
+            step_gamma = gamma if wave_changed else 1.0
+            step_lambda = gae_lambda if wave_changed else 1.0
+        else:
+            step_gamma = gamma
+            step_lambda = gae_lambda
+        delta = r + step_gamma * next_val * nonterminal - v
+        gae = delta + step_gamma * step_lambda * nonterminal * gae
+        ret_mc = r + step_gamma * ret_mc * nonterminal
         steps[t]["advantage"] = gae
         # Use exact terminal MC returns on completed gamma=1.0 episodes so early-wave critic
         # targets do not decay via lambda^T (e.g. 0.95^150 ~= 0.0005).
@@ -568,6 +594,17 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 history.append(json.loads(line))
 
     run_start_t = time.perf_counter()
+    obs_global_len = int(
+        ltd2_env_rs.EnvBridge(cfg.map_dir, half_tile=model.cfg.half_tile).obs_layout()["global_len"]
+    )
+    carried_pending: list[dict[int, dict[str, Any]]] = [{} for _ in range(n_envs)]
+    carried_traces: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    carried_state: dict[str, np.ndarray] | None = None
+    env_started_wave1: list[bool] = [True for _ in range(n_envs)]
+    if state is not None and "last_completed_waves" in state:
+        last_seen_wave = [int(state["last_completed_waves"][i]) for i in range(n_envs)]
+    else:
+        last_seen_wave = [0 for _ in range(n_envs)]
 
     for upd in range(start_update + 1, cfg.total_updates + 1):
         upd_t0 = time.perf_counter()
@@ -653,18 +690,25 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         else:
             cur_gm_merc_kl = cfg.gm_merc_kl
 
-        pending: list[dict[int, dict[str, Any]]] = [{} for _ in range(n_envs)]
-        active_traces: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        pending: list[dict[int, dict[str, Any]]] = carried_pending
+        active_traces: dict[tuple[int, int], list[dict[str, Any]]] = carried_traces
+        rollout_states: list[dict[str, np.ndarray]] = (
+            [carried_state] if carried_state is not None else []
+        )
+        carried_pending = [{} for _ in range(n_envs)]
+        carried_traces = {}
+        carried_state = None
+
         finished_samples: list[dict[str, Any]] = []
-        rollout_states: list[dict[str, np.ndarray]] = []
         ep_finished = 0
+        ep_complete = 0
         ep_waves_sum = 0
+        collected_samples = 0
+        wave_band_collected = empty_wave_band_counts()
+        rollout_workers_by_wave: dict[int, list[float]] = {5: [], 10: [], 15: []}
+        rollout_overbuild_w10: list[float] = []
         action_counts = np.zeros(len(ActionType), dtype=np.int64)
         enemy_target_map = _ENEMY_TARGET_2V2 if cfg.mode == "2v2" else _ENEMY_TARGET_1V1
-        if state is not None and "last_completed_waves" in state:
-            last_seen_wave = [int(state["last_completed_waves"][i]) for i in range(n_envs)]
-        else:
-            last_seen_wave = [0 for _ in range(n_envs)]
         rollout_obs_dtype = torch.bfloat16 if (cfg.use_amp and dev.type == "cuda") else torch.float32
 
         def _credit_batch_outcomes(
@@ -672,7 +716,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             b_env_ids: np.ndarray,
             b_has_step: np.ndarray | None = None,
         ) -> None:
-            nonlocal ep_finished, ep_waves_sum
+            nonlocal ep_finished, ep_complete, ep_waves_sum
             rewards_by_slot = b_state["rewards_by_slot"]
             dones = b_state["dones"]
             winners = b_state["winners"]
@@ -712,6 +756,9 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 if bool(dones[pos]):
                     last_seen_wave[ei] = 0
                     ep_finished += 1
+                    if env_started_wave1[ei]:
+                        ep_complete += 1
+                    env_started_wave1[ei] = True
                     ep_waves_sum += int(term_waves[pos])
                     mkind, opp_side, opp_name = env_match[ei]
                     if mkind in ("heuristic", "gold", "platinum", "league"):
@@ -731,6 +778,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         _compute_gae_segment(
                             tr, 0.0, True, cfg.gamma, cfg.gae_lambda,
                             wave_step_weighting=cfg.wave_step_weighting,
+                            wave_based_gae=cfg.wave_based_gae,
                         )
                         finished_samples.extend(tr)
                     pending[ei].clear()
@@ -739,6 +787,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         _compute_gae_segment(
                             tr, 0.0, True, cfg.gamma, cfg.gae_lambda,
                             wave_step_weighting=cfg.wave_step_weighting,
+                            wave_based_gae=cfg.wave_based_gae,
                         )
                         finished_samples.extend(tr)
                     env_match[ei] = _sample_env_opponent(
@@ -759,9 +808,11 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             b_env_ids: np.ndarray,
             is_async: bool,
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            nonlocal collected_samples
             obs_np = b_state["obs"]
             slots_np = b_state["current_slots"]
             waves_np = b_state["waves"]
+            phases_np = b_state.get("phases")
             b = len(b_env_ids)
 
             use_heur = np.zeros(b, dtype=bool)
@@ -894,7 +945,24 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 for l_row, pos_val in enumerate(learner_pos):
                     pos = int(pos_val)
                     ei = int(b_env_ids[pos])
-                    action_counts[int(at_np[pos])] += 1
+                    chosen_at = int(at_np[pos])
+                    action_counts[chosen_at] += 1
+                    w_cur = int(waves_np[pos])
+                    collected_samples += 1
+                    wave_band_collected[wave_band_name(w_cur)] += 1
+                    if (
+                        phases_np is not None
+                        and int(phases_np[pos]) == 0
+                        and chosen_at == int(ActionType.PASS)
+                        and w_cur in rollout_workers_by_wave
+                    ):
+                        rollout_workers_by_wave[w_cur].append(
+                            float(obs_np[pos, obs_global_len + 3]) * 50.0
+                        )
+                        if w_cur == 10:
+                            rollout_overbuild_w10.append(
+                                (float(obs_np[pos, obs_global_len + 5]) * 5000.0) / 1075.0
+                            )
                     slot = int(slots_np[pos])
                     prev = pending[ei].pop(slot, None)
                     if prev is not None:
@@ -904,8 +972,8 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         "step_idx": step_idx,
                         "env_idx": l_row,
                         "slot": slot,
-                        "wave": int(waves_np[pos]),
-                        "atype": int(at_np[pos]),
+                        "wave": w_cur,
+                        "atype": chosen_at,
                         "arg0": int(a0_np[pos]),
                         "arg1": int(a1_np[pos]),
                         "log_prob": float(lp_np[pos]),
@@ -913,11 +981,47 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         "reward": 0.0,
                         "is_peer": env_match[ei][0] in ("self_play", "league"),
                         "aux_leak": None,
+                        "carry_age": 0,
                     }
             return at_np, a0_np, a1_np
 
         model.eval()
         rollout_steps_collected = 0
+        dropped_samples = 0
+        carried_samples = 0
+        should_defer_truncated = (cfg.drop_truncated or cfg.carry_truncated)
+
+        def _bootstrap_unfinished(
+            val_by_env_map: dict[int, tuple[float, int]],
+        ) -> None:
+            for ei in range(n_envs):
+                c_val, c_slot = val_by_env_map[ei]
+                had_any = False
+                for slot, rec in pending[ei].items():
+                    had_any = True
+                    tr = active_traces.pop((ei, slot), [])
+                    tr.append(rec)
+                    boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(slot))
+                    _compute_gae_segment(
+                        tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
+                        wave_step_weighting=cfg.wave_step_weighting,
+                        wave_based_gae=cfg.wave_based_gae,
+                    )
+                    finished_samples.extend(tr)
+                pending[ei].clear()
+                for (t_ei, sl) in [k for k in active_traces if k[0] == ei]:
+                    had_any = True
+                    tr = active_traces.pop((t_ei, sl))
+                    boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(sl))
+                    _compute_gae_segment(
+                        tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
+                        wave_step_weighting=cfg.wave_step_weighting,
+                        wave_based_gae=cfg.wave_based_gae,
+                    )
+                    finished_samples.extend(tr)
+                if had_any:
+                    env_started_wave1[ei] = False
+
         if cfg.async_rollout:
             target_steps = cfg.rollout_steps * n_envs
             min_b = (
@@ -945,7 +1049,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             assert len(d_ids) == n_envs, f"async drain expected {n_envs} envs, got {len(d_ids)}"
             _credit_batch_outcomes(drained, d_ids, drained["has_step"])
 
-            if not (cfg.drop_truncated and len(finished_samples) > 0):
+            if not (should_defer_truncated and len(finished_samples) > 0):
                 with torch.inference_mode(), amp_ctx:
                     cur_vals = (
                         model.value(
@@ -957,27 +1061,11 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         .numpy()
                     )
                 cur_slots = drained["current_slots"]
-                val_by_env = {int(d_ids[pos]): (float(cur_vals[pos]), int(cur_slots[pos])) for pos in range(len(d_ids))}
-                for ei in range(n_envs):
-                    c_val, c_slot = val_by_env[ei]
-                    for slot, rec in pending[ei].items():
-                        tr = active_traces.pop((ei, slot), [])
-                        tr.append(rec)
-                        boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(slot))
-                        _compute_gae_segment(
-                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
-                            wave_step_weighting=cfg.wave_step_weighting,
-                        )
-                        finished_samples.extend(tr)
-                for (ei, sl), tr in active_traces.items():
-                    if tr:
-                        c_val, c_slot = val_by_env[ei]
-                        boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(sl))
-                        _compute_gae_segment(
-                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
-                            wave_step_weighting=cfg.wave_step_weighting,
-                        )
-                        finished_samples.extend(tr)
+                val_by_env = {
+                    int(d_ids[pos]): (float(cur_vals[pos]), int(cur_slots[pos]))
+                    for pos in range(len(d_ids))
+                }
+                _bootstrap_unfinished(val_by_env)
             async_vec.requeue_ready(d_ids)
         else:
             all_env_ids = np.arange(n_envs, dtype=np.int64)
@@ -990,7 +1078,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 _credit_batch_outcomes(next_state, all_env_ids, None)
                 state = next_state
 
-            if not (cfg.drop_truncated and len(finished_samples) > 0):
+            if not (should_defer_truncated and len(finished_samples) > 0):
                 with torch.inference_mode(), amp_ctx:
                     cur_vals = (
                         model.value(
@@ -1002,31 +1090,47 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         .numpy()
                     )
                 cur_slots = state["current_slots"]
-                for i in range(n_envs):
-                    c_val = float(cur_vals[i])
-                    c_slot = int(cur_slots[i])
-                    for slot, rec in pending[i].items():
-                        tr = active_traces.pop((i, slot), [])
-                        tr.append(rec)
-                        boot_val = _bootstrap_value_for_slot(c_val, c_slot, int(slot))
-                        _compute_gae_segment(
-                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
-                            wave_step_weighting=cfg.wave_step_weighting,
-                        )
-                        finished_samples.extend(tr)
-                for (ei, sl), tr in active_traces.items():
-                    if tr:
-                        boot_val = _bootstrap_value_for_slot(
-                            float(cur_vals[ei]), int(cur_slots[ei]), int(sl)
-                        )
-                        _compute_gae_segment(
-                            tr, boot_val, False, cfg.gamma, cfg.gae_lambda,
-                            wave_step_weighting=cfg.wave_step_weighting,
-                        )
-                        finished_samples.extend(tr)
+                val_by_env = {i: (float(cur_vals[i]), int(cur_slots[i])) for i in range(n_envs)}
+                _bootstrap_unfinished(val_by_env)
 
         batch_np = _stack_batch(finished_samples, rollout_states, mask_keys)
+        if should_defer_truncated and len(finished_samples) > 0:
+            if cfg.carry_truncated:
+                (
+                    carried_state,
+                    carried_samples,
+                    dropped_samples,
+                    _drop_bands,
+                    dropped_envs,
+                ) = compact_carried_traces(
+                    pending,
+                    active_traces,
+                    rollout_states,
+                    mask_keys,
+                    max_carry_updates=cfg.max_carry_updates,
+                )
+                carried_pending = pending
+                carried_traces = active_traces
+                for ei in dropped_envs:
+                    env_started_wave1[ei] = False
+            else:
+                for ei in range(n_envs):
+                    had_dropped = False
+                    if pending[ei]:
+                        dropped_samples += len(pending[ei])
+                        had_dropped = True
+                    for (t_ei, _sl), tr in active_traces.items():
+                        if t_ei == ei and tr:
+                            dropped_samples += len(tr)
+                            had_dropped = True
+                    if had_dropped:
+                        env_started_wave1[ei] = False
         rollout_states.clear()
+        rollout_secs = max(1e-6, time.perf_counter() - upd_t0)
+
+        wave_band_used = empty_wave_band_counts()
+        for w_val in batch_np["wave"].tolist():
+            wave_band_used[wave_band_name(int(w_val))] += 1
         n_samples = len(finished_samples)
         sw = batch_np["sample_weight"]
         if n_samples > 0:
@@ -1101,6 +1205,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             ref_has_v_b = torch.cat(ref_hv_chunks, dim=0)
             ref_sub_lp_b = torch.cat(ref_sub_chunks, dim=0)
 
+        train_t0 = time.perf_counter()
         model.train()
         pg_sum = 0.0
         vf_sum = 0.0
@@ -1116,12 +1221,20 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         n_mb = 0
         mb_size = min(cfg.minibatch_size, n_samples)
 
+        prefetcher = MinibatchPrefetcher(
+            batch_np,
+            present_extras,
+            mask_keys,
+            dev,
+            max_batch_size=max(1, mb_size),
+            pin_memory=cfg.pin_memory,
+        )
+
         for ep_idx in range(cfg.ppo_epochs):
             perm_cpu = torch.randperm(n_samples)
-            for mb_idx, start in enumerate(range(0, n_samples, mb_size)):
-                idx_cpu = perm_cpu[start : start + mb_size]
-                idx = idx_cpu.to(device=dev, non_blocking=True)
-                mb_obs, mb_extras, mb_masks = _slice_heavy_to_dev(idx_cpu.numpy())
+            for mb_idx, idx, mb_obs, mb_extras, mb_masks in prefetcher.iter_minibatches(
+                perm_cpu, mb_size
+            ):
                 with amp_ctx:
                     new_lp, ent, _val, v_raw, aux_leak, at_logits = model.evaluate_actions_rich(
                         mb_obs,
@@ -1255,9 +1368,18 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 ent_sum += float(ent_loss.item())
                 n_mb += 1
 
+        del prefetcher
         del batch_np
+        train_secs = max(1e-6, time.perf_counter() - train_t0)
 
         upd_elapsed = max(1e-6, time.perf_counter() - upd_t0)
+        mean_wave_val = float(ep_waves_sum / max(1, ep_finished))
+        rollout_fp = compute_rollout_fingerprint(
+            action_counts,
+            mean_wave=mean_wave_val,
+            workers_by_wave=rollout_workers_by_wave,
+            overbuild_w10=rollout_overbuild_w10,
+        )
         tot_act = max(1, int(action_counts.sum()))
         act_dist = {
             "pass": float(action_counts[ActionType.PASS] / tot_act),
@@ -1412,7 +1534,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 extra={"mode": cfg.mode, "update": upd, "learner_elo": pool.learner_elo},
             )
             inflight = {m[2] for m in env_match if m[0] == "league"} | permanent_protected
-            pool.add_snapshot(snap_name, snap_path, protected=inflight)
+            pool.add_snapshot(
+                snap_name,
+                snap_path,
+                protected=inflight,
+                fingerprint=rollout_fp,
+                diversity_weight=cfg.league_diversity_weight,
+            )
             for i in range(n_envs):
                 mkind, _oside, oname = env_match[i]
                 if mkind == "league" and oname not in pool.entries:
@@ -1456,8 +1584,19 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "update": upd,
             "total_env_steps": total_env_steps,
             "samples": n_samples,
+            "collected_samples": collected_samples,
+            "dropped_samples": dropped_samples,
+            "carried_samples": carried_samples,
+            "retention_rate": float(n_samples / max(1, collected_samples)),
             "episodes": ep_finished,
-            "mean_wave": float(ep_waves_sum / max(1, ep_finished)),
+            "complete_episodes": ep_complete,
+            "complete_ep_frac": float(ep_complete / max(1, ep_finished)),
+            "wave_band_collected": wave_band_collected,
+            "wave_band_used": wave_band_used,
+            "rollout_secs": float(rollout_secs),
+            "train_secs": float(train_secs),
+            "fingerprint": rollout_fp,
+            "mean_wave": mean_wave_val,
             "pg_loss": pg_sum / max(1, n_mb),
             "vf_loss": vf_sum / max(1, n_mb),
             "aux_leak_loss": aux_sum / max(1, n_aux) if n_aux > 0 else 0.0,
