@@ -213,7 +213,7 @@ class CachedEncoderRunner:
                     idx_t = torch.as_tensor(wh_miss_idx, device=device, dtype=torch.long)
                     sub_wh = model.wave_history_encoder(
                         wh_t[idx_t], bsz=len(wh_miss_idx), device=device, dtype=dtype
-                    )
+                    ).to(dtype=dtype)
                     for j, orig_i in enumerate(wh_miss_idx):
                         wh_out[orig_i] = sub_wh[j]
                         self._hist_cache[keys[orig_i]] = (wh_miss_keys[j], sub_wh[j].detach())
