@@ -17,7 +17,13 @@ import torch.nn.functional as F
 from ltd2_rl.action_codec import ActionType
 from ltd2_rl.gm_merc import GMMercPrior, compute_gm_merc_kl
 from ltd2_rl.gm_placement import GMPlacementPrior, compute_gm_placement_kl
-from ltd2_rl.league import GOLD_OPPONENT, HEURISTIC_OPPONENT, PLATINUM_OPPONENT, OpponentPool
+from ltd2_rl.league import (
+    DIAMOND_OPPONENT,
+    GOLD_OPPONENT,
+    HEURISTIC_OPPONENT,
+    PLATINUM_OPPONENT,
+    OpponentPool,
+)
 from ltd2_rl.model import (
     V2_EXTRA_KEYS,
     LazyMaskProvider,
@@ -84,9 +90,13 @@ class PPOConfig:
     heuristic_prob: float = 0.20
     gold_prob: float = 0.0
     platinum_prob: float = 0.0
+    diamond_prob: float = 0.0
     dynamic_opponents: bool = False
     dynamic_include_gold: bool = True
     heuristic_opponent_prob: float | None = None
+    reset_snapshots: list[Any] | None = None
+    reset_snapshot_meta: list[tuple[str, int, str]] | None = None
+    snapshot_reset_prob: float = 0.0
     max_waves: int = 21
     king_hp_shaping_weight: float = 0.0
     hidden_dim: int = 256
@@ -523,33 +533,71 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     vec: Any = None
     async_vec: Any = None
     state: dict[str, np.ndarray] | None = None
+    n_envs = cfg.num_envs
+
+    # Pre-assign fixed symmetric DiamondBot (+10 starting income) slots so Wave-1 resets have
+    # zero starting-income lag or mismatch against `env_match[ei]`.
+    diamond_env_sides: dict[int, int] = {}
+    if (
+        cfg.diamond_prob > 0.0
+        and exploiter_target_model is None
+        and cfg.heuristic_opponent_prob is None
+    ):
+        n_diam = max(1, min(n_envs, int(round(n_envs * float(cfg.diamond_prob)))))
+        start_d = n_envs - n_diam
+        for k_d, ei_d in enumerate(range(start_d, n_envs)):
+            # opp_side == 1 -> opponent is East (+10 east); opp_side == -1 -> opponent is West (+10 west)
+            diamond_env_sides[ei_d] = 1 if (k_d % 2 == 0) else -1
+
+    use_snap_pool = bool(
+        cfg.reset_snapshots
+        and cfg.reset_snapshot_meta
+        and float(cfg.snapshot_reset_prob) > 0.0
+    )
+    if use_snap_pool:
+        assert cfg.reset_snapshots is not None and cfg.reset_snapshot_meta is not None
+        if len(cfg.reset_snapshots) != len(cfg.reset_snapshot_meta):
+            raise ValueError(
+                f"reset_snapshots len ({len(cfg.reset_snapshots)}) != "
+                f"reset_snapshot_meta len ({len(cfg.reset_snapshot_meta)})"
+            )
+
     if cfg.async_rollout:
         async_vec = ltd2_env_rs.PyAsyncVecEnv(
             cfg.map_dir,
             mode=cfg.mode,
-            num_envs=cfg.num_envs,
-            base_seed=cfg.base_seed + start_update * cfg.num_envs,
+            num_envs=n_envs,
+            base_seed=cfg.base_seed + start_update * n_envs,
             max_waves=cfg.max_waves,
             king_hp_shaping_weight=cfg.king_hp_shaping_weight,
             auto_reset=True,
             num_threads=cfg.num_threads,
             **env_feature_kwargs,
         )
+        for ei_d, opp_s in diamond_env_sides.items():
+            async_vec.set_env_starting_income(ei_d, 10 if opp_s == -1 else 0, 10 if opp_s == 1 else 0)
+        if use_snap_pool:
+            async_vec.set_reset_snapshots(cfg.reset_snapshots, float(cfg.snapshot_reset_prob))
         async_vec.reset_all()
+        init_snap_idxs = async_vec.env_snapshot_indices()
     else:
         vec = ltd2_env_rs.PyVecEnv(
             cfg.map_dir,
             mode=cfg.mode,
-            num_envs=cfg.num_envs,
-            base_seed=cfg.base_seed + start_update * cfg.num_envs,
+            num_envs=n_envs,
+            base_seed=cfg.base_seed + start_update * n_envs,
             max_waves=cfg.max_waves,
             king_hp_shaping_weight=cfg.king_hp_shaping_weight,
             auto_reset=True,
             num_threads=cfg.num_threads,
             **env_feature_kwargs,
         )
+        for ei_d, opp_s in diamond_env_sides.items():
+            vec.set_env_starting_income(ei_d, 10 if opp_s == -1 else 0, 10 if opp_s == 1 else 0)
+        if use_snap_pool:
+            vec.set_reset_snapshots(cfg.reset_snapshots, float(cfg.snapshot_reset_prob))
         state = vec.reset_all()
-    n_envs = cfg.num_envs
+        init_snap_idxs = vec.env_snapshot_indices()
     mask_keys = (
         "action_types",
         "variants",
@@ -571,21 +619,51 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         if exploiter_target_model is not None
         else pool.sample_active_opponents(rng, k=max(1, cfg.active_league_k))
     )
-    env_match = [
-        _sample_env_opponent(
+
+    def _assign_env_match_for(
+        ei_idx: int,
+        snap_idx_val: int,
+        upd_num: int,
+        cur_active_snaps: list[Any],
+        cur_p_self: float,
+        cur_p_league: float,
+        cur_p_heur: float,
+        cur_p_plat: float,
+        cur_p_gold: float,
+    ) -> tuple[str, int, str]:
+        if use_snap_pool and snap_idx_val >= 0:
+            assert cfg.reset_snapshot_meta is not None
+            return cfg.reset_snapshot_meta[snap_idx_val]
+        if ei_idx in diamond_env_sides:
+            return ("diamond", diamond_env_sides[ei_idx], DIAMOND_OPPONENT)
+        return _sample_env_opponent(
             rng,
             pool,
+            cur_p_self,
+            cur_p_league,
+            cur_p_heur,
+            ei_idx,
+            upd_num,
+            active_snaps=cur_active_snaps,
+            p_plat=cur_p_plat,
+            p_gold=cur_p_gold,
+        )
+
+    env_match = [
+        _assign_env_match_for(
+            i,
+            int(init_snap_idxs[i]),
+            start_update + 1,
+            active_snaps,
             p_self,
             p_league,
             p_heur,
-            i,
-            start_update + 1,
-            active_snaps=active_snaps,
-            p_plat=p_plat,
-            p_gold=p_gold,
+            p_plat,
+            p_gold,
         )
         for i in range(n_envs)
     ]
+    env_is_drill: list[bool] = [int(init_snap_idxs[i]) >= 0 for i in range(n_envs)]
 
     history: list[dict[str, Any]] = []
     if cfg.resume and metrics_path is not None and metrics_path.exists():
@@ -600,7 +678,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
     carried_pending: list[dict[int, dict[str, Any]]] = [{} for _ in range(n_envs)]
     carried_traces: dict[tuple[int, int], list[dict[str, Any]]] = {}
     carried_state: dict[str, np.ndarray] | None = None
-    env_started_wave1: list[bool] = [True for _ in range(n_envs)]
+    env_started_wave1: list[bool] = [int(init_snap_idxs[i]) < 0 for i in range(n_envs)]
     if state is not None and "last_completed_waves" in state:
         last_seen_wave = [int(state["last_completed_waves"][i]) for i in range(n_envs)]
     else:
@@ -702,6 +780,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
         finished_samples: list[dict[str, Any]] = []
         ep_finished = 0
         ep_complete = 0
+        ep_drill = 0
         ep_waves_sum = 0
         collected_samples = 0
         wave_band_collected = empty_wave_band_counts()
@@ -716,7 +795,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             b_env_ids: np.ndarray,
             b_has_step: np.ndarray | None = None,
         ) -> None:
-            nonlocal ep_finished, ep_complete, ep_waves_sum
+            nonlocal ep_finished, ep_complete, ep_drill, ep_waves_sum
             rewards_by_slot = b_state["rewards_by_slot"]
             dones = b_state["dones"]
             winners = b_state["winners"]
@@ -756,12 +835,13 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                 if bool(dones[pos]):
                     last_seen_wave[ei] = 0
                     ep_finished += 1
-                    if env_started_wave1[ei]:
+                    if env_is_drill[ei]:
+                        ep_drill += 1
+                    elif env_started_wave1[ei]:
                         ep_complete += 1
-                    env_started_wave1[ei] = True
                     ep_waves_sum += int(term_waves[pos])
                     mkind, opp_side, opp_name = env_match[ei]
-                    if mkind in ("heuristic", "gold", "platinum", "league"):
+                    if mkind in ("heuristic", "gold", "platinum", "diamond", "league"):
                         w = int(winners[pos])
                         learner_west = opp_side == 1
                         if w == 0:
@@ -790,17 +870,20 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                             wave_based_gae=cfg.wave_based_gae,
                         )
                         finished_samples.extend(tr)
-                    env_match[ei] = _sample_env_opponent(
-                        rng,
-                        pool,
+                    snap_idx_arr = b_state.get("env_snapshot_idx")
+                    new_snap_idx = int(snap_idx_arr[pos]) if snap_idx_arr is not None else -1
+                    env_is_drill[ei] = new_snap_idx >= 0
+                    env_started_wave1[ei] = new_snap_idx < 0
+                    env_match[ei] = _assign_env_match_for(
+                        ei,
+                        new_snap_idx,
+                        upd,
+                        active_snaps,
                         p_self,
                         p_league,
                         p_heur,
-                        ei,
-                        upd,
-                        active_snaps=active_snaps,
-                        p_plat=p_plat,
-                        p_gold=p_gold,
+                        p_plat,
+                        p_gold,
                     )
 
         def _select_batch_actions(
@@ -833,7 +916,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
                         use_heur[pos] = True
                     elif mkind == "gold":
                         use_gold[pos] = True
-                    elif mkind == "platinum":
+                    elif mkind in ("platinum", "diamond"):
                         use_plat[pos] = True
                     else:
                         league_indices.setdefault(opp_name, []).append(pos)
@@ -1590,6 +1673,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "retention_rate": float(n_samples / max(1, collected_samples)),
             "episodes": ep_finished,
             "complete_episodes": ep_complete,
+            "drill_episodes": ep_drill,
             "complete_ep_frac": float(ep_complete / max(1, ep_finished)),
             "wave_band_collected": wave_band_collected,
             "wave_band_used": wave_band_used,
@@ -1613,6 +1697,7 @@ def train_ppo(cfg: PPOConfig) -> tuple[Ltd2ActorCritic, list[dict[str, Any]]]:
             "learner_elo": float(pool.learner_elo),
             "gold_ema_wr": float(pool.entries[GOLD_OPPONENT].ema_win_rate),
             "plat_ema_wr": float(pool.entries[PLATINUM_OPPONENT].ema_win_rate),
+            "diamond_ema_wr": float(pool.entries[DIAMOND_OPPONENT].ema_win_rate),
             "target_ema_wr": (
                 float(pool.entries[EXPLOITER_TARGET_NAME].ema_win_rate)
                 if EXPLOITER_TARGET_NAME in pool.entries

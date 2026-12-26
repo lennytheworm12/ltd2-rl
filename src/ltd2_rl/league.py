@@ -16,7 +16,8 @@ from ltd2_rl.model import Ltd2ActorCritic, load_checkpoint
 HEURISTIC_OPPONENT = "heuristic"
 GOLD_OPPONENT = "gold"
 PLATINUM_OPPONENT = "platinum"
-FIXED_OPPONENTS = (HEURISTIC_OPPONENT, GOLD_OPPONENT, PLATINUM_OPPONENT)
+DIAMOND_OPPONENT = "diamond"
+FIXED_OPPONENTS = (HEURISTIC_OPPONENT, GOLD_OPPONENT, PLATINUM_OPPONENT, DIAMOND_OPPONENT)
 
 
 @dataclass
@@ -75,6 +76,7 @@ class OpponentPool:
             HEURISTIC_OPPONENT: OpponentEntry(name=HEURISTIC_OPPONENT, ckpt_path=None, elo=1000.0),
             GOLD_OPPONENT: OpponentEntry(name=GOLD_OPPONENT, ckpt_path=None, elo=1250.0),
             PLATINUM_OPPONENT: OpponentEntry(name=PLATINUM_OPPONENT, ckpt_path=None, elo=1400.0),
+            DIAMOND_OPPONENT: OpponentEntry(name=DIAMOND_OPPONENT, ckpt_path=None, elo=1600.0),
         }
         self._snapshot_order: list[str] = []
         self._model_cache: OrderedDict[str, Ltd2ActorCritic] = OrderedDict()
@@ -325,6 +327,10 @@ class OpponentPool:
         if PLATINUM_OPPONENT not in entries:
             entries[PLATINUM_OPPONENT] = OpponentEntry(
                 name=PLATINUM_OPPONENT, ckpt_path=None, elo=1400.0
+            )
+        if DIAMOND_OPPONENT not in entries:
+            entries[DIAMOND_OPPONENT] = OpponentEntry(
+                name=DIAMOND_OPPONENT, ckpt_path=None, elo=1600.0
             )
         pool.entries = entries
         return pool
