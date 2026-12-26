@@ -28,6 +28,53 @@ TIER_BONUS_INCOME: dict[str, int] = {
     "master": 30,
 }
 
+# Mercenary costs >= 80m count as mid/high-tier power sends (above Snail/Lizard/Brute/DT spam).
+POWER_MERC_MIN_COST = 80
+
+
+def summarize_merc_counts(
+    merc_counts: np.ndarray,
+    merc_costs: np.ndarray,
+    merc_names: list[str],
+    top_k: int = 5,
+) -> dict[str, Any]:
+    """Computes merc diversity, mean cost, power-merc share (>=80m), and top-k breakdown."""
+    tot = int(merc_counts.sum())
+    if tot <= 0:
+        return {
+            "merc_hires": 0,
+            "power_merc_frac": 0.0,
+            "mean_merc_cost": 0.0,
+            "merc_entropy": 0.0,
+            "top_mercs": [],
+        }
+    probs = merc_counts.astype(np.float64) / float(tot)
+    nz = probs > 0.0
+    entropy = float(-np.sum(probs[nz] * np.log(probs[nz])))
+    power_frac = float(merc_counts[merc_costs >= POWER_MERC_MIN_COST].sum() / float(tot))
+    mean_cost = float((merc_counts * merc_costs).sum() / float(tot))
+    order = np.argsort(-merc_counts)
+    top_mercs: list[dict[str, Any]] = []
+    for idx in order[:top_k]:
+        cnt = int(merc_counts[idx])
+        if cnt <= 0:
+            break
+        top_mercs.append(
+            {
+                "name": merc_names[int(idx)],
+                "cost": int(merc_costs[int(idx)]),
+                "count": cnt,
+                "frac": float(cnt / float(tot)),
+            }
+        )
+    return {
+        "merc_hires": tot,
+        "power_merc_frac": power_frac,
+        "mean_merc_cost": mean_cost,
+        "merc_entropy": entropy,
+        "top_mercs": top_mercs,
+    }
+
 
 def wilson_ci(score_sum: float, n: int, z: float = 1.959963984540054) -> tuple[float, float]:
     """Exact Wilson score confidence interval for win-rate in `[0, 1]`."""
@@ -299,3 +346,251 @@ def evaluate_cross_play_matrix(
             }
             pair_idx += 1
     return matrix
+
+
+@torch.no_grad()
+def evaluate_match_with_fingerprints(
+    model_a: Ltd2ActorCritic,
+    model_b: Ltd2ActorCritic,
+    map_dir: str | Path,
+    *,
+    mode: str = "2v2",
+    games: int = 64,
+    base_seed: int = 80000,
+    device: str = "auto",
+    deterministic: bool = True,
+    use_amp: bool = True,
+    num_threads: int = 8,
+    pre_income_ms: int = 0,
+    pool_combat_mercs: bool = False,
+    max_waves: int = 21,
+    max_steps: int = 15_000,
+) -> dict[str, Any]:
+    """Mirror-paired head-to-head match (`model_a` vs `model_b`) with full telemetry for both sides.
+
+    Uses exact mirror-paired seeds (`base_seed + i` played once as West and once as East) so
+    identical models deterministically score an exact 50.0% and variance is halved.
+    """
+    if model_a.cfg.half_tile != model_b.cfg.half_tile:
+        raise ValueError(
+            f"model_a.half_tile ({model_a.cfg.half_tile}) != model_b.half_tile ({model_b.cfg.half_tile})"
+        )
+    dev = _select_device(device)
+    if dev.type == "cuda":
+        torch.set_float32_matmul_precision("high")
+    amp_ctx = (
+        torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        if (use_amp and dev.type == "cuda")
+        else contextlib.nullcontext()
+    )
+    obs_dt = torch.bfloat16 if (use_amp and dev.type == "cuda") else torch.float32
+    model_a = model_a.to(dev).eval()
+    model_b = model_b.to(dev).eval()
+
+    bridge = ltd2_env_rs.EnvBridge(str(map_dir), half_tile=model_a.cfg.half_tile)
+    obs_global_len = int(bridge.obs_layout()["global_len"])
+    vi = bridge.vocab_info()
+    unit_meta = vi.get("unit_meta", {})
+    merc_ids: list[str] = list(vi["mercs"])
+    merc_names = [str(unit_meta.get(mid, {}).get("name") or mid) for mid in merc_ids]
+    merc_costs = np.array(
+        [int(unit_meta.get(mid, {}).get("mythium_cost", 20)) for mid in merc_ids],
+        dtype=np.int32,
+    )
+
+    n_west = (games + 1) // 2
+    n_east = games - n_west
+    pair_seeds = [int(base_seed + i) for i in range(n_west)] + [
+        int(base_seed + i) for i in range(n_east)
+    ]
+
+    kw: dict[str, Any] = {}
+    if model_a.cfg.half_tile:
+        kw["half_tile"] = True
+    if pre_income_ms > 0:
+        kw["pre_income_ms"] = int(pre_income_ms)
+    if pool_combat_mercs:
+        kw["pool_combat_mercs"] = True
+
+    vec = ltd2_env_rs.PyVecEnv(
+        str(map_dir),
+        mode=mode,
+        num_envs=games,
+        base_seed=base_seed,
+        max_waves=max_waves,
+        auto_reset=False,
+        num_threads=min(num_threads, max(1, games)),
+        **kw,
+    )
+    state = vec.reset_all(seeds=pair_seeds)
+    done_flags = np.zeros(games, dtype=bool)
+    winners = np.zeros(games, dtype=np.int8)
+    term_waves = np.zeros(games, dtype=np.int32)
+    a_is_west = np.array([i < n_west for i in range(games)], dtype=bool)
+
+    def _new_side_tracker() -> dict[str, Any]:
+        return {
+            "action_counts": np.zeros(len(ActionType), dtype=np.int64),
+            "merc_counts": np.zeros(len(merc_costs), dtype=np.int64),
+            "workers_by_wave": {5: [], 10: [], 15: []},
+            "overbuild_w10": [],
+            "recorded_w": set(),
+            "max_workers": {},  # (env_i, slot) -> peak workers observed
+        }
+
+    tr_a = _new_side_tracker()
+    tr_b = _new_side_tracker()
+
+    def _record_side(
+        tr: dict[str, Any],
+        pos_idx: np.ndarray,
+        obs_np: np.ndarray,
+        slots: np.ndarray,
+        waves: np.ndarray,
+        phases: np.ndarray,
+        at_np: np.ndarray,
+        a0_np: np.ndarray,
+    ) -> None:
+        for ei in pos_idx:
+            ei_i = int(ei)
+            sl = int(slots[ei_i])
+            chosen = int(at_np[ei_i])
+            tr["action_counts"][chosen] += 1
+            w_now = float(obs_np[ei_i, obs_global_len + 3]) * 50.0
+            mk = (ei_i, sl)
+            prev_max = tr["max_workers"].get(mk, 0.0)
+            if w_now > prev_max:
+                tr["max_workers"][mk] = w_now
+            if chosen == int(ActionType.HIRE_MERC):
+                m_idx = int(a0_np[ei_i])
+                if 0 <= m_idx < len(tr["merc_counts"]):
+                    tr["merc_counts"][m_idx] += 1
+            w_cur = int(waves[ei_i])
+            if (
+                int(phases[ei_i]) == 0
+                and chosen == int(ActionType.PASS)
+                and w_cur in tr["workers_by_wave"]
+            ):
+                key = (ei_i, w_cur, sl)
+                if key not in tr["recorded_w"]:
+                    tr["recorded_w"].add(key)
+                    tr["workers_by_wave"][w_cur].append(w_now)
+                    if w_cur == 10:
+                        tr["overbuild_w10"].append(
+                            (float(obs_np[ei_i, obs_global_len + 5]) * 5000.0) / 1075.0
+                        )
+
+    step = 0
+    while not bool(done_flags.all()) and step < max_steps:
+        obs_np = state["obs"]
+        slots = state["current_slots"]
+        waves = state["waves"]
+        phases = state["phases"]
+        active = ~done_flags
+        slot_west = slots <= 4
+        a_turn = active & (slot_west == a_is_west)
+        b_turn = active & (slot_west != a_is_west)
+
+        at_np = np.zeros(games, dtype=np.uint8)
+        a0_np = np.zeros(games, dtype=np.int32)
+        a1_np = np.zeros(games, dtype=np.int32)
+
+        if a_turn.any():
+            pos_a = np.flatnonzero(a_turn)
+            obs_a = torch.from_numpy(np.ascontiguousarray(obs_np[pos_a])).to(
+                device=dev, dtype=obs_dt, non_blocking=True
+            )
+            ext_a = v2_extras_np_to_torch(
+                {k: state[k][pos_a] for k in V2_EXTRA_KEYS if k in state}, dev
+            )
+            mk_a = LazyMaskProvider(state, pos_a, dev)
+            with torch.inference_mode(), amp_ctx:
+                at_t, a0_t, a1_t, _, _, _ = model_a.act(
+                    obs_a, mk_a, deterministic=deterministic, need_entropy=False, extras=ext_a
+                )
+            act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+            at_np[pos_a] = act_cpu[:, 0].astype(np.uint8)
+            a0_np[pos_a] = act_cpu[:, 1].astype(np.int32)
+            a1_np[pos_a] = act_cpu[:, 2].astype(np.int32)
+            _record_side(tr_a, pos_a, obs_np, slots, waves, phases, at_np, a0_np)
+
+        if b_turn.any():
+            pos_b = np.flatnonzero(b_turn)
+            obs_b = torch.from_numpy(np.ascontiguousarray(obs_np[pos_b])).to(
+                device=dev, dtype=obs_dt, non_blocking=True
+            )
+            ext_b = v2_extras_np_to_torch(
+                {k: state[k][pos_b] for k in V2_EXTRA_KEYS if k in state}, dev
+            )
+            mk_b = LazyMaskProvider(state, pos_b, dev)
+            with torch.inference_mode(), amp_ctx:
+                at_t, a0_t, a1_t, _, _, _ = model_b.act(
+                    obs_b, mk_b, deterministic=deterministic, need_entropy=False, extras=ext_b
+                )
+            act_cpu = torch.stack([at_t, a0_t, a1_t], dim=-1).cpu().numpy()
+            at_np[pos_b] = act_cpu[:, 0].astype(np.uint8)
+            a0_np[pos_b] = act_cpu[:, 1].astype(np.int32)
+            a1_np[pos_b] = act_cpu[:, 2].astype(np.int32)
+            _record_side(tr_b, pos_b, obs_np, slots, waves, phases, at_np, a0_np)
+
+        state = vec.step_all(at_np, a0_np, a1_np)
+        newly_done = state["dones"] & (~done_flags)
+        if newly_done.any():
+            winners = np.where(newly_done, state["winners"], winners)
+            tw = state.get("terminal_waves", state["waves"])
+            term_waves = np.where(newly_done, tw, term_waves)
+            done_flags |= newly_done
+        step += 1
+
+    wins = losses = draws = 0
+    west_wins = east_wins = 0
+    for i in range(games):
+        w_val = int(winners[i])
+        aw = bool(a_is_west[i])
+        if w_val == 0:
+            draws += 1
+        elif (w_val == 1 and aw) or (w_val == -1 and not aw):
+            wins += 1
+            if aw:
+                west_wins += 1
+            else:
+                east_wins += 1
+        else:
+            losses += 1
+
+    mean_wave = float(np.mean(term_waves)) if games > 0 else 0.0
+    score_sum = wins + 0.5 * draws
+    ci_lo, ci_hi = wilson_ci(score_sum, games)
+
+    def _finalize_side(tr: dict[str, Any]) -> dict[str, Any]:
+        fp = compute_rollout_fingerprint(
+            tr["action_counts"],
+            mean_wave=mean_wave,
+            workers_by_wave=tr["workers_by_wave"],
+            overbuild_w10=tr["overbuild_w10"],
+        )
+        fp["mean_max_workers"] = (
+            float(np.mean(list(tr["max_workers"].values()))) if tr["max_workers"] else 0.0
+        )
+        fp.update(summarize_merc_counts(tr["merc_counts"], merc_costs, merc_names))
+        return fp
+
+    return {
+        "games": games,
+        "mode": mode,
+        "pre_income_ms": int(pre_income_ms),
+        "pool_combat_mercs": bool(pool_combat_mercs),
+        "wins": wins,
+        "losses": losses,
+        "draws": draws,
+        "score_rate": float(score_sum / max(1, games)),
+        "win_rate": float(wins / max(1, games)),
+        "wilson_95_ci": [ci_lo, ci_hi],
+        "west_wins": west_wins,
+        "west_games": n_west,
+        "east_wins": east_wins,
+        "east_games": n_east,
+        "avg_wave": mean_wave,
+        "model_a_telemetry": _finalize_side(tr_a),
+        "model_b_telemetry": _finalize_side(tr_b),
+    }

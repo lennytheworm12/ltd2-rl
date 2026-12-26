@@ -1810,9 +1810,13 @@ def evaluate_vs_heuristic(
         num_threads=num_threads,
         **ht_kw,
     )
-    state = vec.reset_all()
+    state = vec.reset_all(
+        seeds=[int(base_seed + i) for i in range((games + 1) // 2)]
+        + [int(base_seed + i) for i in range(games - (games + 1) // 2)]
+    )
     done_flags = np.zeros(games, dtype=bool)
     winners = np.zeros(games, dtype=np.int8)
+    term_waves = np.zeros(games, dtype=np.int32)
     policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
 
     guard = 0
@@ -1852,18 +1856,28 @@ def evaluate_vs_heuristic(
         newly_done = state["dones"] & (~done_flags)
         if newly_done.any():
             winners = np.where(newly_done, state["winners"], winners)
+            tw = state.get("terminal_waves", state["waves"])
+            term_waves = np.where(newly_done, tw, term_waves)
             done_flags |= newly_done
         guard += 1
 
     policy_wins = 0
     policy_losses = 0
     draws = 0
+    west_wins = 0
+    east_wins = 0
+    n_west = int(policy_west.sum())
+    n_east = games - n_west
     for i in range(games):
         w = int(winners[i])
         if w == 0:
             draws += 1
         elif (w == 1 and policy_west[i]) or (w == -1 and not policy_west[i]):
             policy_wins += 1
+            if policy_west[i]:
+                west_wins += 1
+            else:
+                east_wins += 1
         else:
             policy_losses += 1
 
@@ -1874,6 +1888,11 @@ def evaluate_vs_heuristic(
         "losses": policy_losses,
         "draws": draws,
         "win_rate": policy_wins / max(1, games),
+        "west_wins": west_wins,
+        "west_games": n_west,
+        "east_wins": east_wins,
+        "east_games": n_east,
+        "avg_wave": float(np.mean(term_waves)) if games > 0 else 0.0,
     }
 
 
@@ -2059,9 +2078,13 @@ def evaluate_vs_model(
         num_threads=num_threads,
         **ht_kw,
     )
-    state = vec.reset_all()
+    state = vec.reset_all(
+        seeds=[int(base_seed + i) for i in range((games + 1) // 2)]
+        + [int(base_seed + i) for i in range(games - (games + 1) // 2)]
+    )
     done_flags = np.zeros(games, dtype=bool)
     winners = np.zeros(games, dtype=np.int8)
+    term_waves = np.zeros(games, dtype=np.int32)
     policy_west = np.array([i < (games + 1) // 2 for i in range(games)], dtype=bool)
 
     guard = 0
@@ -2124,18 +2147,28 @@ def evaluate_vs_model(
         newly_done = state["dones"] & (~done_flags)
         if newly_done.any():
             winners = np.where(newly_done, state["winners"], winners)
+            tw = state.get("terminal_waves", state["waves"])
+            term_waves = np.where(newly_done, tw, term_waves)
             done_flags |= newly_done
         guard += 1
 
     policy_wins = 0
     policy_losses = 0
     draws = 0
+    west_wins = 0
+    east_wins = 0
+    n_west = int(policy_west.sum())
+    n_east = games - n_west
     for i in range(games):
         w = int(winners[i])
         if w == 0:
             draws += 1
         elif (w == 1 and policy_west[i]) or (w == -1 and not policy_west[i]):
             policy_wins += 1
+            if policy_west[i]:
+                west_wins += 1
+            else:
+                east_wins += 1
         else:
             policy_losses += 1
 
@@ -2146,4 +2179,9 @@ def evaluate_vs_model(
         "losses": policy_losses,
         "draws": draws,
         "win_rate": policy_wins / max(1, games),
+        "west_wins": west_wins,
+        "west_games": n_west,
+        "east_wins": east_wins,
+        "east_games": n_east,
+        "avg_wave": float(np.mean(term_waves)) if games > 0 else 0.0,
     }
